@@ -22,8 +22,12 @@ export default function HomePage() {
         health={studio.health}
         workerOnline={studio.workerOnline}
         hasJob={Boolean(job)}
+        recentJobs={studio.recentJobs}
+        currentJobId={job?.id ?? null}
         onModeChange={studio.setProviderMode}
         onDryRunToggle={studio.toggleDryRun}
+        onUpdateProviderConfig={studio.updateProviderConfig}
+        onSelectJob={studio.handleSelectJob}
         onNewProject={studio.handleNewProject}
       />
 

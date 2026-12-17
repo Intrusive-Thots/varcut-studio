@@ -77,7 +77,7 @@ export function UploadZone({
             type="button"
             disabled={uploading || !workerOnline}
             onClick={() => inputRef.current?.click()}
-            className="inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-studio-bg shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center gap-2 rounded-xl bg-accent px-5 py-2.5 text-sm font-semibold text-studio-bg shadow-sm transition hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-studio-elevated disabled:text-studio-dim disabled:opacity-60"
           >
             <Clapperboard className="h-4 w-4" />
             Choose Video File

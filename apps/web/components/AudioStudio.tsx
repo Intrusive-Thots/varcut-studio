@@ -19,9 +19,11 @@ const VOICE_OPTIONS = [
   { value: "am_adam", label: "Kokoro-82M · Adam (US M)" },
   { value: "bf_emma", label: "Kokoro-82M · Emma (UK F)" },
   { value: "qwen3_clone", label: "Qwen3-TTS · Source Voice Clone" },
-  { value: "elevenlabs_rachel", label: "ElevenLabs · Rachel" },
-  { value: "elevenlabs_adam", label: "ElevenLabs · Adam" },
-  { value: "elevenlabs_bella", label: "ElevenLabs · Bella" },
+  { value: "elevenlabs_rachel", label: "ElevenLabs · Rachel (TTS)" },
+  { value: "elevenlabs_adam", label: "ElevenLabs · Adam (TTS)" },
+  { value: "elevenlabs_bella", label: "ElevenLabs · Bella (TTS)" },
+  { value: "elevenlabs_sts_rachel", label: "ElevenLabs · Voice Changer (Rachel STS)" },
+  { value: "elevenlabs_sts_adam", label: "ElevenLabs · Voice Changer (Adam STS)" },
 ];
 
 export function AudioStudio({

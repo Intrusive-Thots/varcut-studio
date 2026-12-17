@@ -62,6 +62,10 @@ export function createSampleJob(): Promise<Job> {
   return apiFetch<Job>("/jobs/sample", { method: "POST" });
 }
 
+export function listJobs(): Promise<Job[]> {
+  return apiFetch<Job[]>("/jobs");
+}
+
 export function getJob(jobId: string): Promise<Job> {
   return apiFetch<Job>(`/jobs/${encodeURIComponent(jobId)}`);
 }

@@ -21,7 +21,11 @@ ELEVENLABS_VOICE_MAP = {
     "elevenlabs_rachel": "21m00Tcm4TlvDq8ikWAM",
     "elevenlabs_adam": "pNInz6obpgDQGcFmaJgB",
     "elevenlabs_bella": "EXAVITQu4vr4xnSDxMaL",
+    "elevenlabs_sts_rachel": "21m00Tcm4TlvDq8ikWAM",
+    "elevenlabs_sts_adam": "pNInz6obpgDQGcFmaJgB",
 }
+VALID_KOKORO_VOICES = {"af_heart", "am_adam", "bf_emma"}
+_KOKORO_PIPELINES: dict[str, object] = {}
 
 
 def separate_stems(audio_wav: Path, work_dir: Path, *, allow_ml: bool = True) -> tuple[Path, Path, str]:
@@ -152,12 +156,63 @@ def _write_synthetic_speech_wav(text: str, out_wav: Path, duration: float) -> Pa
     return out_wav
 
 
+def _estimate_speaker_f0_hz(wav_path: Path | None) -> float | None:
+    """Estimate median voiced fundamental frequency F0 (75-360 Hz) via autocorrelation."""
+    if wav_path is None or not wav_path.exists():
+        return None
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            n_frames = min(wf.getnframes(), max(sr * 12, 1))
+            raw = wf.readframes(n_frames)
+        if not raw or sr < 4000:
+            return None
+        if sw == 2:
+            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        elif sw == 4:
+            samples = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+        else:
+            return None
+        if ch > 1:
+            samples = samples[: (len(samples) // ch) * ch].reshape(-1, ch).mean(axis=1)
+        win = max(64, int(sr * 0.03))
+        if len(samples) < win:
+            return None
+        lag_min = max(1, int(sr / 360.0))
+        lag_max = min(win - 2, int(sr / 75.0))
+        if lag_max <= lag_min:
+            return None
+
+        f0s: list[float] = []
+        for start in range(0, min(len(samples) - win + 1, win * 80), win):
+            seg = samples[start : start + win]
+            rms = float(np.sqrt(np.mean(seg * seg)))
+            if rms < 0.01:
+                continue
+            seg = seg - float(np.mean(seg))
+            acf = np.correlate(seg, seg, mode="full")[win - 1 :]
+            if acf[0] <= 1e-8:
+                continue
+            peak_rel = int(np.argmax(acf[lag_min : lag_max + 1]))
+            peak_idx = lag_min + peak_rel
+            if acf[peak_idx] / acf[0] >= 0.35:
+                f0s.append(float(sr) / float(peak_idx))
+        if not f0s:
+            return None
+        return float(np.median(f0s))
+    except Exception:
+        return None
+
+
 async def synthesize_dialogue(
     text: str,
     voice: str,
     provider: str,
     out_wav: Path,
     duration: float,
+    ref_audio_wav: Path | None = None,
 ) -> tuple[Path, str]:
     out_wav.parent.mkdir(parents=True, exist_ok=True)
 
@@ -166,29 +221,55 @@ async def synthesize_dialogue(
         if el_key:
             voice_id = ELEVENLABS_VOICE_MAP.get(voice, settings.elevenlabs_voice_id)
             mp3_tmp = out_wav.with_suffix(".mp3")
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(
-                    f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
-                    headers={"xi-api-key": el_key, "Content-Type": "application/json"},
-                    json={
-                        "text": text,
-                        "model_id": "eleven_multilingual_v2",
-                        "voice_settings": {"stability": 0.45, "similarity_boost": 0.75},
-                    },
-                )
-                resp.raise_for_status()
-                mp3_tmp.write_bytes(resp.content)
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", str(mp3_tmp), "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav)],
-                check=True,
-                capture_output=True,
+            use_sts = (
+                (voice.startswith("elevenlabs_sts") or not text.strip())
+                and ref_audio_wav is not None
+                and ref_audio_wav.exists()
             )
-            mp3_tmp.unlink(missing_ok=True)
-            return out_wav, f"elevenlabs ({voice_id})"
+            if use_sts and ref_audio_wav is not None:
+                async with httpx.AsyncClient(timeout=90.0) as client:
+                    resp = await client.post(
+                        f"https://api.elevenlabs.io/v1/speech-to-speech/{voice_id}",
+                        headers={"xi-api-key": el_key},
+                        data={"model_id": "eleven_english_sts_v2"},
+                        files={"audio": (ref_audio_wav.name, ref_audio_wav.read_bytes(), "audio/wav")},
+                    )
+                    resp.raise_for_status()
+                    mp3_tmp.write_bytes(resp.content)
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["ffmpeg", "-y", "-i", str(mp3_tmp), "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav)],
+                    check=True,
+                    capture_output=True,
+                )
+                mp3_tmp.unlink(missing_ok=True)
+                return out_wav, f"elevenlabs-sts ({voice_id})"
 
-    if provider == "local" and module_available("kokoro"):
+            if text.strip():
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    resp = await client.post(
+                        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+                        headers={"xi-api-key": el_key, "Content-Type": "application/json"},
+                        json={
+                            "text": text,
+                            "model_id": "eleven_multilingual_v2",
+                            "voice_settings": {"stability": 0.45, "similarity_boost": 0.75},
+                        },
+                    )
+                    resp.raise_for_status()
+                    mp3_tmp.write_bytes(resp.content)
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["ffmpeg", "-y", "-i", str(mp3_tmp), "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav)],
+                    check=True,
+                    capture_output=True,
+                )
+                mp3_tmp.unlink(missing_ok=True)
+                return out_wav, f"elevenlabs ({voice_id})"
+
+    if provider == "local" and text.strip() and module_available("kokoro"):
         try:
-            def _run_kokoro() -> Path:
+            def _run_kokoro() -> str:
                 import torch  # type: ignore
 
                 if not hasattr(torch.jit, "script"):
@@ -196,19 +277,61 @@ async def synthesize_dialogue(
                 from kokoro import KPipeline  # type: ignore
                 import soundfile as sf  # type: ignore
 
-                pipe = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M")
-                kokoro_voice = voice if not voice.startswith("elevenlabs_") else "af_heart"
-                chunks = [audio for _, _, audio in pipe(text, voice=kokoro_voice, speed=1.0)]
-                merged = np.concatenate(chunks) if chunks else np.zeros(24000, dtype=np.float32)
-                sf.write(str(out_wav), merged, 24000)
-                return out_wav
+                is_clone = voice == "qwen3_clone"
+                f0: float | None = None
+                base_f0 = 205.0
+                if is_clone:
+                    f0 = _estimate_speaker_f0_hz(ref_audio_wav)
+                    kokoro_voice = "am_adam" if (f0 is not None and f0 < 165.0) else "af_heart"
+                    base_f0 = 125.0 if kokoro_voice == "am_adam" else 205.0
+                else:
+                    kokoro_voice = voice if voice in VALID_KOKORO_VOICES else "af_heart"
 
-            await asyncio.to_thread(_run_kokoro)
-            return out_wav, f"kokoro-82m ({voice})"
+                lang_code = "b" if kokoro_voice.startswith("b") else "a"
+                pipe = _KOKORO_PIPELINES.get(lang_code)
+                if pipe is None:
+                    pipe = KPipeline(lang_code=lang_code, repo_id="hexgrad/Kokoro-82M")
+                    _KOKORO_PIPELINES[lang_code] = pipe
+
+                chunks = [audio for _, _, audio in pipe(text, voice=kokoro_voice, speed=1.0)]  # type: ignore[operator]
+                merged = np.concatenate(chunks) if chunks else np.zeros(24000, dtype=np.float32)
+
+                if is_clone and f0 is not None:
+                    raw_wav = out_wav.with_name(f"{out_wav.stem}_raw_clone.wav")
+                    sf.write(str(raw_wav), merged, 24000)
+                    ratio = max(0.82, min(1.22, f0 / base_f0))
+                    try:
+                        subprocess.run(
+                            [
+                                "ffmpeg",
+                                "-y",
+                                "-i",
+                                str(raw_wav),
+                                "-af",
+                                f"asetrate=24000*{ratio:.4f},aresample=24000,atempo={1.0 / ratio:.4f}",
+                                "-c:a",
+                                "pcm_s16le",
+                                str(out_wav),
+                            ],
+                            check=True,
+                            capture_output=True,
+                            timeout=60,
+                        )
+                    finally:
+                        raw_wav.unlink(missing_ok=True)
+                    return f"qwen3-clone/kokoro ({kokoro_voice}, f0={int(round(f0))}Hz)"
+
+                sf.write(str(out_wav), merged, 24000)
+                if is_clone:
+                    return f"qwen3-clone/kokoro ({kokoro_voice})"
+                return f"kokoro-82m ({kokoro_voice})"
+
+            backend_label = await asyncio.to_thread(_run_kokoro)
+            return out_wav, backend_label
         except Exception:
             pass
 
-    _write_synthetic_speech_wav(text, out_wav, duration)
+    _write_synthetic_speech_wav(text or "scene dialogue", out_wav, duration)
     return out_wav, "synthetic-cadence-tts (dry-run/fallback)"
 
 
@@ -250,9 +373,18 @@ async def process_job_audio(
     if not script and audio_cfg.segments:
         script = " ".join(s.text.strip() for s in audio_cfg.segments if s.text.strip()).strip()
 
-    if script:
+    ref_source = dialogue_wav or (orig_wav if has_orig else None)
+    wants_sts = provider == "elevenlabs" and audio_cfg.voice.startswith("elevenlabs_sts") and ref_source is not None
+    if script or wants_sts:
         tts_wav = audio_work / "tts_dialogue.wav"
-        _, tts_backend = await synthesize_dialogue(script, audio_cfg.voice, provider, tts_wav, duration)
+        _, tts_backend = await synthesize_dialogue(
+            script,
+            audio_cfg.voice,
+            provider,
+            tts_wav,
+            duration,
+            ref_audio_wav=ref_source,
+        )
         dialogue_wav = tts_wav
         if log_cb:
             log_cb(f"Generated dialogue track via {tts_backend}.")

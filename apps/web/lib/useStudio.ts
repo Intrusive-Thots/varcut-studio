@@ -38,10 +38,17 @@ const DEFAULT_AUDIO_SETTINGS: RenderAudioSettings = {
   reverb: "none",
 };
 
+type PendingVariablePatch = {
+  label?: string;
+  category?: Category;
+  edit?: Partial<VariableEdit>;
+};
+
 export function useStudio() {
   const [health, setHealth] = useState<Health | null>(null);
   const [workerOnline, setWorkerOnline] = useState<boolean>(true);
   const [job, setJob] = useState<Job | null>(null);
+  const [recentJobs, setRecentJobs] = useState<Job[]>([]);
   const [selectedVarId, setSelectedVarId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"edit" | "compare">("edit");
   const [uploading, setUploading] = useState(false);
@@ -57,6 +64,7 @@ export function useStudio() {
   );
 
   const patchTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const pendingPatches = useRef<Record<string, PendingVariablePatch>>({});
   const unsubRef = useRef<(() => void) | null>(null);
   const prevStatusRef = useRef<string | null>(null);
 
@@ -70,38 +78,98 @@ export function useStudio() {
     }
   }, []);
 
-  const watchJobStatus = useCallback((jobId: string) => {
-    if (unsubRef.current) {
-      unsubRef.current();
-      unsubRef.current = null;
+  const refreshJobs = useCallback(async () => {
+    try {
+      const jobs = await api.listJobs();
+      setRecentJobs(jobs);
+    } catch {
+      // ignore offline polling errors
     }
-    unsubRef.current = api.subscribeJobStatus(
-      jobId,
-      (updated) => {
-        setJob(updated);
-        if (updated.variables.length > 0) {
-          setSelectedVarId((prev) =>
-            prev && updated.variables.some((v) => v.id === prev)
-              ? prev
-              : updated.variables[0].id
-          );
-        }
-        if (
-          prevStatusRef.current === "rendering" &&
-          updated.status === "done" &&
-          updated.output_url
-        ) {
-          setActiveTab("compare");
-        }
-        prevStatusRef.current = updated.status;
-      },
-      (msg) => setErrorBanner(msg)
+  }, []);
+
+  const flushPendingPatches = useCallback(async (jobId: string) => {
+    const entries = Object.entries(pendingPatches.current);
+    if (entries.length === 0) return;
+
+    Object.keys(patchTimers.current).forEach((varId) => {
+      clearTimeout(patchTimers.current[varId]);
+      delete patchTimers.current[varId];
+    });
+    pendingPatches.current = {};
+
+    await Promise.all(
+      entries.map(([varId, patch]) => api.patchVariable(jobId, varId, patch))
     );
   }, []);
 
-  // Initial mount: check health & restore last job from localStorage
+  const watchJobStatus = useCallback(
+    (jobId: string) => {
+      if (unsubRef.current) {
+        unsubRef.current();
+        unsubRef.current = null;
+      }
+      unsubRef.current = api.subscribeJobStatus(
+        jobId,
+        (updated) => {
+          setJob(updated);
+          if (updated.variables.length > 0) {
+            setSelectedVarId((prev) =>
+              prev && updated.variables.some((v) => v.id === prev)
+                ? prev
+                : updated.variables[0].id
+            );
+          }
+          if (
+            prevStatusRef.current === "rendering" &&
+            updated.status === "done" &&
+            updated.output_url
+          ) {
+            setActiveTab("compare");
+          }
+          if (updated.status === "ready" || updated.status === "done") {
+            void refreshJobs();
+          }
+          prevStatusRef.current = updated.status;
+        },
+        (msg) => setErrorBanner(msg)
+      );
+    },
+    [refreshJobs]
+  );
+
+  const hydrateJobState = useCallback(
+    (loaded: Job) => {
+      setJob(loaded);
+      prevStatusRef.current = loaded.status;
+      setSelectedVarId(
+        loaded.variables.length > 0 ? loaded.variables[0].id : null
+      );
+      if (loaded.transcript.length > 0) {
+        setAudioSettings({
+          ...DEFAULT_AUDIO_SETTINGS,
+          segments: loaded.transcript,
+          edited_script: loaded.transcript.map((s) => s.text).join(" "),
+        });
+      } else {
+        setAudioSettings(DEFAULT_AUDIO_SETTINGS);
+      }
+      setActiveTab(
+        loaded.status === "done" && loaded.output_url ? "compare" : "edit"
+      );
+      if (loaded.status === "discovering" || loaded.status === "rendering") {
+        watchJobStatus(loaded.id);
+      } else if (unsubRef.current) {
+        unsubRef.current();
+        unsubRef.current = null;
+      }
+    },
+    [watchJobStatus]
+  );
+
+  // Initial mount: check health, recent jobs, & restore last job from localStorage
   useEffect(() => {
     void refreshHealth();
+    void refreshJobs();
     const healthInterval = setInterval(() => void refreshHealth(), 12000);
 
     const savedId =
@@ -109,26 +177,7 @@ export function useStudio() {
     if (savedId) {
       void api
         .getJob(savedId)
-        .then((loaded) => {
-          setJob(loaded);
-          prevStatusRef.current = loaded.status;
-          if (loaded.variables.length > 0) {
-            setSelectedVarId(loaded.variables[0].id);
-          }
-          if (loaded.transcript.length > 0) {
-            setAudioSettings((prev) => ({
-              ...prev,
-              segments: loaded.transcript,
-              edited_script: loaded.transcript.map((s) => s.text).join(" "),
-            }));
-          }
-          if (loaded.status === "done" && loaded.output_url) {
-            setActiveTab("compare");
-          }
-          if (loaded.status === "discovering" || loaded.status === "rendering") {
-            watchJobStatus(loaded.id);
-          }
-        })
+        .then((loaded) => hydrateJobState(loaded))
         .catch(() => {
           if (typeof window !== "undefined") {
             localStorage.removeItem(LAST_JOB_KEY);
@@ -141,35 +190,65 @@ export function useStudio() {
       if (unsubRef.current) unsubRef.current();
       Object.values(patchTimers.current).forEach(clearTimeout);
     };
-  }, [refreshHealth, watchJobStatus]);
+  }, [hydrateJobState, refreshHealth, refreshJobs]);
 
-  const setProviderMode = useCallback(
-    async (mode: RuntimeMode) => {
+  const updateProviderConfig = useCallback(
+    async (patch: Partial<ProviderConfig>) => {
       try {
-        const nextCfg = await api.updateConfig({ mode });
+        const nextCfg = await api.updateConfig(patch);
         setHealth((prev) => (prev ? { ...prev, config: nextCfg } : prev));
         setErrorBanner(null);
       } catch (e) {
-        setErrorBanner(e instanceof Error ? e.message : "Failed updating provider mode");
+        setErrorBanner(
+          e instanceof Error ? e.message : "Failed updating provider configuration"
+        );
       }
     },
     []
   );
 
-  const toggleDryRun = useCallback(async (dry_run: boolean) => {
-    try {
-      const nextCfg: ProviderConfig = await api.updateConfig({ dry_run });
-      setHealth((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+  const setProviderMode = useCallback(
+    async (mode: RuntimeMode) => {
+      await updateProviderConfig({ mode });
+    },
+    [updateProviderConfig]
+  );
+
+  const toggleDryRun = useCallback(
+    async (dry_run: boolean) => {
+      await updateProviderConfig({ dry_run });
+    },
+    [updateProviderConfig]
+  );
+
+  const handleSelectJob = useCallback(
+    async (jobId: string) => {
       setErrorBanner(null);
-    } catch (e) {
-      setErrorBanner(e instanceof Error ? e.message : "Failed updating dry-run flag");
-    }
-  }, []);
+      Object.values(patchTimers.current).forEach(clearTimeout);
+      patchTimers.current = {};
+      pendingPatches.current = {};
+      try {
+        const loaded = await api.getJob(jobId);
+        if (typeof window !== "undefined") {
+          localStorage.setItem(LAST_JOB_KEY, loaded.id);
+        }
+        hydrateJobState(loaded);
+      } catch (e) {
+        setErrorBanner(
+          e instanceof Error ? e.message : "Failed loading selected project"
+        );
+      }
+    },
+    [hydrateJobState]
+  );
 
   const handleUpload = useCallback(
     async (file: File) => {
       setUploading(true);
       setErrorBanner(null);
+      Object.values(patchTimers.current).forEach(clearTimeout);
+      patchTimers.current = {};
+      pendingPatches.current = {};
       try {
         const created = await api.uploadVideo(file);
         if (typeof window !== "undefined") {
@@ -183,18 +262,22 @@ export function useStudio() {
         const disc = await api.discoverVariables(created.id);
         setJob(disc);
         watchJobStatus(created.id);
+        void refreshJobs();
       } catch (e) {
         setErrorBanner(e instanceof Error ? e.message : "Upload failed");
       } finally {
         setUploading(false);
       }
     },
-    [watchJobStatus]
+    [refreshJobs, watchJobStatus]
   );
 
   const handleLoadSample = useCallback(async () => {
     setUploading(true);
     setErrorBanner(null);
+    Object.values(patchTimers.current).forEach(clearTimeout);
+    patchTimers.current = {};
+    pendingPatches.current = {};
     try {
       const created = await api.createSampleJob();
       if (typeof window !== "undefined") {
@@ -208,12 +291,13 @@ export function useStudio() {
       const disc = await api.discoverVariables(created.id);
       setJob(disc);
       watchJobStatus(created.id);
+      void refreshJobs();
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : "Failed loading demo clip");
     } finally {
       setUploading(false);
     }
-  }, [watchJobStatus]);
+  }, [refreshJobs, watchJobStatus]);
 
   const handleRediscover = useCallback(async () => {
     if (!job) return;
@@ -246,7 +330,9 @@ export function useStudio() {
         );
         setSelectedVarId(added.id);
       } catch (e) {
-        setErrorBanner(e instanceof Error ? e.message : "Failed tracking point variable");
+        setErrorBanner(
+          e instanceof Error ? e.message : "Failed tracking point variable"
+        );
       } finally {
         setAddingPoint(false);
       }
@@ -255,14 +341,7 @@ export function useStudio() {
   );
 
   const handleUpdateVariable = useCallback(
-    (
-      varId: string,
-      patch: {
-        label?: string;
-        category?: Category;
-        edit?: Partial<VariableEdit>;
-      }
-    ) => {
+    (varId: string, patch: PendingVariablePatch) => {
       if (!job) return;
       const jobId = job.id;
 
@@ -277,18 +356,35 @@ export function useStudio() {
               : {
                   ...v,
                   label: patch.label !== undefined ? patch.label : v.label,
-                  category: patch.category !== undefined ? patch.category : v.category,
+                  category:
+                    patch.category !== undefined ? patch.category : v.category,
                   edit: patch.edit ? { ...v.edit, ...patch.edit } : v.edit,
                 }
           ),
         };
       });
 
+      // Merge into pending patches so rapid edits across different fields never overwrite each other
+      const existing = pendingPatches.current[varId];
+      const merged: PendingVariablePatch = {
+        ...existing,
+        ...(patch.label !== undefined ? { label: patch.label } : {}),
+        ...(patch.category !== undefined ? { category: patch.category } : {}),
+        ...(patch.edit || existing?.edit
+          ? { edit: { ...existing?.edit, ...patch.edit } }
+          : {}),
+      };
+      pendingPatches.current[varId] = merged;
+
       if (patchTimers.current[varId]) {
         clearTimeout(patchTimers.current[varId]);
       }
       patchTimers.current[varId] = setTimeout(() => {
-        void api.patchVariable(jobId, varId, patch).catch((e) => {
+        const toSend = pendingPatches.current[varId];
+        delete pendingPatches.current[varId];
+        delete patchTimers.current[varId];
+        if (!toSend) return;
+        void api.patchVariable(jobId, varId, toSend).catch((e) => {
           setErrorBanner(e instanceof Error ? e.message : "Failed saving variable");
         });
       }, 400);
@@ -299,6 +395,11 @@ export function useStudio() {
   const handleDeleteVariable = useCallback(
     async (varId: string) => {
       if (!job) return;
+      if (patchTimers.current[varId]) {
+        clearTimeout(patchTimers.current[varId]);
+        delete patchTimers.current[varId];
+      }
+      delete pendingPatches.current[varId];
       try {
         await api.deleteVariable(job.id, varId);
         setJob((prev) => {
@@ -330,7 +431,9 @@ export function useStudio() {
             : prev
         );
       } catch (e) {
-        setErrorBanner(e instanceof Error ? e.message : "Reference upload failed");
+        setErrorBanner(
+          e instanceof Error ? e.message : "Reference upload failed"
+        );
       }
     },
     [job]
@@ -386,6 +489,7 @@ export function useStudio() {
     }
 
     try {
+      await flushPendingPatches(job.id);
       prevStatusRef.current = "rendering";
       const started = await api.startRender(job.id, {
         video: { ...videoSettings, seed: effectiveSeed },
@@ -394,15 +498,20 @@ export function useStudio() {
       setJob(started);
       watchJobStatus(job.id);
     } catch (e) {
-      setErrorBanner(e instanceof Error ? e.message : "Render failed to start");
+      setErrorBanner(
+        e instanceof Error ? e.message : "Render failed to start"
+      );
     }
-  }, [job, videoSettings, audioSettings, watchJobStatus]);
+  }, [audioSettings, flushPendingPatches, job, videoSettings, watchJobStatus]);
 
   const handleNewProject = useCallback(() => {
     if (unsubRef.current) {
       unsubRef.current();
       unsubRef.current = null;
     }
+    Object.values(patchTimers.current).forEach(clearTimeout);
+    patchTimers.current = {};
+    pendingPatches.current = {};
     if (typeof window !== "undefined") {
       localStorage.removeItem(LAST_JOB_KEY);
     }
@@ -419,6 +528,7 @@ export function useStudio() {
     health,
     workerOnline,
     job,
+    recentJobs,
     selectedVarId,
     setSelectedVarId,
     activeTab,
@@ -432,8 +542,10 @@ export function useStudio() {
     setVideoSettings,
     audioSettings,
     setAudioSettings,
+    updateProviderConfig,
     setProviderMode,
     toggleDryRun,
+    handleSelectJob,
     handleUpload,
     handleLoadSample,
     handleRediscover,

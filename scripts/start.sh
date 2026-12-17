@@ -37,9 +37,15 @@ trap cleanup SIGINT SIGTERM EXIT
 if [[ "$VARCUT_MODE" == "hybrid" || "$VARCUT_MODE" == "free_local" ]]; then
   if curl -fsS --max-time 1 "$COMFYUI_URL/system_stats" >/dev/null 2>&1; then
     echo "[OK] ComfyUI online at $COMFYUI_URL"
-  elif [[ "${1:-}" == "--with-comfyui" && -f "$ROOT_DIR/runtime/ComfyUI/main.py" ]]; then
-    echo "Starting ComfyUI at $COMFYUI_URL..."
-    "$WORKER_DIR/.venv/bin/python" "$ROOT_DIR/runtime/ComfyUI/main.py" --listen 127.0.0.1 --port 8188 &
+  elif [[ "${1:-}" != "--no-comfyui" && -f "$ROOT_DIR/runtime/ComfyUI/main.py" ]]; then
+    COMFY_ARGS=(--listen 127.0.0.1 --port 8188 --disable-auto-launch)
+    if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+      COMFY_ARGS+=(--cpu)
+      echo "Starting headless ComfyUI on CPU at $COMFYUI_URL..."
+    else
+      echo "Starting headless ComfyUI (GPU) at $COMFYUI_URL..."
+    fi
+    "$WORKER_DIR/.venv/bin/python" "$ROOT_DIR/runtime/ComfyUI/main.py" "${COMFY_ARGS[@]}" &
     PIDS+=("$!")
   else
     echo "[INFO] ComfyUI not reachable at $COMFYUI_URL (Hybrid mode will use Cloud keys or FFmpeg Dry-Run preview)."

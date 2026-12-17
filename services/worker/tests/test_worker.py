@@ -15,7 +15,7 @@ REPO_ROOT = WORKER_ROOT.parents[1]
 if str(WORKER_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKER_ROOT))
 
-from app.adapters import cloud_video_client, comfyui_client, ffmpeg_utils, vision_discover
+from app.adapters import audio_pipeline, cloud_video_client, comfyui_client, ffmpeg_utils, vision_discover
 from app.config import Settings
 from app.main import create_app
 from app.models import RenderVideoSettings, Variable, VariableEdit
@@ -435,4 +435,77 @@ def test_fal_and_runway_aleph2_http_contracts(tmp_path: Path, monkeypatch) -> No
     assert v2v_calls[0]["model"] == "aleph2"
     assert v2v_calls[0]["videoUri"] == "runway://ephemeral/123"
     assert v2v_calls[0]["keyframes"][0]["seconds"] == 1.25
+
+
+def test_audio_clone_and_elevenlabs_sts_contracts(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import math
+    import wave
+    import httpx
+    import numpy as np
+
+    sr = 22050
+    dur = 0.6
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+    sig = 0.5 * np.sin(2 * math.pi * 130.0 * t)
+    pcm = np.clip(sig * 32767.0, -32767, 32767).astype("<i2")
+
+    ref_wav = tmp_path / "ref_130hz.wav"
+    with wave.open(str(ref_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    est_f0 = audio_pipeline._estimate_speaker_f0_hz(ref_wav)
+    assert est_f0 is not None
+    assert 115.0 <= est_f0 <= 145.0
+
+    # Build real MP3 bytes for the mocked ElevenLabs STS response so ffmpeg conversion succeeds
+    mock_mp3 = tmp_path / "mock_sts.mp3"
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(ref_wav), "-c:a", "libmp3lame", "-q:a", "5", str(mock_mp3)],
+        check=True,
+        capture_output=True,
+    )
+    mp3_bytes = mock_mp3.read_bytes()
+
+    sts_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sts_urls.append(f"{request.method} {request.url}")
+        assert request.headers.get("xi-api-key") == "test-el-key"
+        return httpx.Response(200, content=mp3_bytes)
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: orig_async_client(
+            transport=transport,
+            trust_env=False,
+            **{k: v for k, v in kw.items() if k not in ("transport", "trust_env")},
+        ),
+    )
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-el-key")
+
+    sts_out = tmp_path / "sts_out.wav"
+    out_path, backend = asyncio.run(
+        audio_pipeline.synthesize_dialogue(
+            "",
+            "elevenlabs_sts_rachel",
+            "elevenlabs",
+            sts_out,
+            dur,
+            ref_audio_wav=ref_wav,
+        )
+    )
+    assert sts_urls == ["POST https://api.elevenlabs.io/v1/speech-to-speech/21m00Tcm4TlvDq8ikWAM"]
+    assert backend == "elevenlabs-sts (21m00Tcm4TlvDq8ikWAM)"
+    assert out_path.exists() and out_path.stat().st_size > 1000
+    with wave.open(str(out_path), "rb") as out_wf:
+        assert out_wf.getframerate() == 44100
+        assert out_wf.getnchannels() == 2
+
 

@@ -1,0 +1,228 @@
+{
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "_meta": { "title": "Load Source Character Video" },
+    "inputs": {
+      "video": "{{SOURCE_VIDEO}}",
+      "force_rate": "{{FPS}}",
+      "custom_width": "{{WIDTH}}",
+      "custom_height": "{{HEIGHT}}",
+      "frame_load_cap": "{{NUM_FRAMES}}",
+      "skip_first_frames": 0,
+      "select_every_nth": 1
+    }
+  },
+  "2": {
+    "class_type": "VHS_LoadVideo",
+    "_meta": { "title": "Load Character Mask Video" },
+    "inputs": {
+      "video": "{{MASK_VIDEO}}",
+      "force_rate": "{{FPS}}",
+      "custom_width": "{{WIDTH}}",
+      "custom_height": "{{HEIGHT}}",
+      "frame_load_cap": "{{NUM_FRAMES}}",
+      "skip_first_frames": 0,
+      "select_every_nth": 1
+    }
+  },
+  "3": {
+    "class_type": "LoadImage",
+    "_meta": { "title": "Load Replacement Character Reference" },
+    "inputs": {
+      "image": "{{REFERENCE_IMAGE}}"
+    }
+  },
+  "4": {
+    "class_type": "ImageToMask",
+    "_meta": { "title": "Convert Mask Video To Mask" },
+    "inputs": {
+      "image": ["2", 0],
+      "channel": "red"
+    }
+  },
+  "5": {
+    "class_type": "GrowMaskWithBlur",
+    "_meta": { "title": "Feather Character Mask" },
+    "inputs": {
+      "mask": ["4", 0],
+      "expand": 6,
+      "incremental_expandrate": 0.0,
+      "tapered_corners": true,
+      "flip_input": false,
+      "blur_radius": "{{FEATHER_PX}}",
+      "lerp_alpha": "{{MASK_STRENGTH}}",
+      "decay_factor": 1.0,
+      "fill_holes": true
+    }
+  },
+  "6": {
+    "class_type": "OnnxDetectionModelLoader",
+    "_meta": { "title": "Load ViTPose & YOLOv10 ONNX Models" },
+    "inputs": {
+      "vitpose_model": "{{VITPOSE_MODEL}}",
+      "yolo_model": "{{YOLO_MODEL}}",
+      "onnx_device": "{{ONNX_DEVICE}}"
+    }
+  },
+  "16": {
+    "class_type": "PoseAndFaceDetection",
+    "_meta": { "title": "Detect Character Pose & Face Crops" },
+    "inputs": {
+      "model": ["6", 0],
+      "images": ["1", 0],
+      "width": "{{WIDTH}}",
+      "height": "{{HEIGHT}}",
+      "retarget_image": ["3", 0],
+      "face_padding": 16
+    }
+  },
+  "17": {
+    "class_type": "DrawViTPose",
+    "_meta": { "title": "Render Retargeted ViTPose Skeleton" },
+    "inputs": {
+      "pose_data": ["16", 0],
+      "width": "{{WIDTH}}",
+      "height": "{{HEIGHT}}",
+      "retarget_padding": 16,
+      "body_stick_width": -1,
+      "hand_stick_width": -1,
+      "draw_head": true
+    }
+  },
+  "18": {
+    "class_type": "CLIPVisionLoader",
+    "_meta": { "title": "Load CLIP Vision H" },
+    "inputs": {
+      "clip_name": "{{CLIP_VISION_MODEL}}"
+    }
+  },
+  "19": {
+    "class_type": "WanVideoClipVisionEncode",
+    "_meta": { "title": "Encode Reference Character CLIP Features" },
+    "inputs": {
+      "clip_vision": ["18", 0],
+      "image_1": ["3", 0],
+      "strength_1": 1.0,
+      "strength_2": 1.0,
+      "crop": "center",
+      "combine_embeds": "average",
+      "force_offload": true
+    }
+  },
+  "7": {
+    "class_type": "WanVideoModelLoader",
+    "_meta": { "title": "Load Wan 2.2 Animate Model" },
+    "inputs": {
+      "model": "{{WAN_ANIMATE_MODEL}}",
+      "base_precision": "bf16",
+      "quantization": "disabled",
+      "load_device": "offload_device",
+      "attention_mode": "sdpa"
+    }
+  },
+  "8": {
+    "class_type": "WanVideoVAELoader",
+    "_meta": { "title": "Load Wan 2.2 VAE" },
+    "inputs": {
+      "model_name": "{{WAN_VAE}}",
+      "precision": "bf16"
+    }
+  },
+  "9": {
+    "class_type": "LoadWanVideoT5TextEncoder",
+    "_meta": { "title": "Load UMT5 Text Encoder" },
+    "inputs": {
+      "model_name": "{{TEXT_ENCODER}}",
+      "precision": "bf16",
+      "load_device": "offload_device",
+      "quantization": "disabled"
+    }
+  },
+  "10": {
+    "class_type": "WanVideoTextEncode",
+    "_meta": { "title": "Encode Character Prompt" },
+    "inputs": {
+      "t5": ["9", 0],
+      "positive_prompt": "{{POSITIVE_PROMPT}}",
+      "negative_prompt": "{{NEGATIVE_PROMPT}}",
+      "force_offload": true
+    }
+  },
+  "11": {
+    "class_type": "WanVideoAnimateEmbeds",
+    "_meta": { "title": "Build Character Animate Conditioning" },
+    "inputs": {
+      "vae": ["8", 0],
+      "clip_embeds": ["19", 0],
+      "pose_images": ["17", 0],
+      "face_images": ["16", 1],
+      "ref_images": ["3", 0],
+      "bg_images": ["1", 0],
+      "mask": ["5", 0],
+      "width": "{{WIDTH}}",
+      "height": "{{HEIGHT}}",
+      "num_frames": "{{NUM_FRAMES}}",
+      "force_offload": true,
+      "frame_window_size": 77,
+      "colormatch": "mkl",
+      "pose_strength": "{{MOTION_STRENGTH}}",
+      "face_strength": "{{MOTION_STRENGTH}}"
+    }
+  },
+  "12": {
+    "class_type": "WanVideoSampler",
+    "_meta": { "title": "Sample Wan 2.2 Animate" },
+    "inputs": {
+      "model": ["7", 0],
+      "text_embeds": ["10", 0],
+      "image_embeds": ["11", 0],
+      "steps": "{{STEPS}}",
+      "cfg": "{{CFG}}",
+      "shift": 5.0,
+      "seed": "{{SEED}}",
+      "force_offload": true,
+      "scheduler": "unipc",
+      "riflex_freq_index": 0
+    }
+  },
+  "13": {
+    "class_type": "WanVideoDecode",
+    "_meta": { "title": "Decode Character Latents" },
+    "inputs": {
+      "vae": ["8", 0],
+      "samples": ["12", 0],
+      "enable_vae_tiling": false,
+      "tile_x": 272,
+      "tile_y": 272,
+      "tile_stride_x": 144,
+      "tile_stride_y": 128
+    }
+  },
+  "14": {
+    "class_type": "ColorMatch",
+    "_meta": { "title": "Color-Match Character Into Scene" },
+    "inputs": {
+      "image_ref": ["1", 0],
+      "image_target": ["13", 0],
+      "method": "mkl",
+      "strength": "{{COLOR_MATCH}}"
+    }
+  },
+  "15": {
+    "class_type": "VHS_VideoCombine",
+    "_meta": { "title": "Save Animated Character Pass" },
+    "inputs": {
+      "images": ["14", 0],
+      "frame_rate": "{{FPS}}",
+      "loop_count": 0,
+      "filename_prefix": "{{OUTPUT_PREFIX}}",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 18,
+      "save_metadata": true,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true
+    }
+  }
+}

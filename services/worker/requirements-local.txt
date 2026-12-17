@@ -1,0 +1,12 @@
+# Optional local ML inference packages (install via `./scripts/setup.sh --local-ml`)
+transformers>=4.49.0
+accelerate>=1.0.0
+qwen-vl-utils>=0.0.8
+faster-whisper>=1.1.0
+demucs>=4.0.1
+kokoro>=0.8.4
+soundfile>=0.12.1
+rembg>=2.0.59
+onnx>=1.16.0
+gguf>=0.10.0
+git+https://github.com/facebookresearch/sam2.git

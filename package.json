@@ -1,0 +1,16 @@
+{
+  "name": "varcut-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "VarCut Studio — Local-first Hybrid AI Video Variable Editor",
+  "scripts": {
+    "dev": "bash ./scripts/start.sh",
+    "setup": "bash ./scripts/setup.sh",
+    "setup:local": "bash ./scripts/setup.sh --comfyui --download-models",
+    "setup:keys": "python3 ./scripts/configure_keys.py",
+    "setup:models": "services/worker/.venv/bin/python ./scripts/download_models.py",
+    "build": "npm --prefix apps/web run build",
+    "typecheck": "npm --prefix apps/web run typecheck",
+    "test": "services/worker/.venv/bin/pytest services/worker/tests -q"
+  }
+}

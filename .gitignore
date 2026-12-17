@@ -1,0 +1,22 @@
+# Dependencies & builds
+node_modules/
+.next/
+out/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime & user data
+data/
+runtime/
+
+# Environment secrets
+.env
+.env.local
+services/worker/.env
+
+# OS & logs
+.DS_Store
+*.log

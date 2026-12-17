@@ -1,0 +1,438 @@
+"""Comprehensive unit & FastAPI integration tests for VarCut Studio worker."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+WORKER_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = WORKER_ROOT.parents[1]
+if str(WORKER_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORKER_ROOT))
+
+from app.adapters import cloud_video_client, comfyui_client, ffmpeg_utils, vision_discover
+from app.config import Settings
+from app.main import create_app
+from app.models import RenderVideoSettings, Variable, VariableEdit
+
+
+def _poll_until_settled(client: TestClient, job_id: str, timeout_sec: float = 40.0) -> dict:
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        resp = client.get(f"/jobs/{job_id}/status?poll=1")
+        assert resp.status_code == 200
+        data = resp.json()
+        if data["status"] in ("ready", "done", "error"):
+            return data
+        time.sleep(0.2)
+    raise AssertionError(f"Job {job_id} did not settle within {timeout_sec}s")
+
+
+def test_ffmpeg_utils_pipeline(tmp_path: Path) -> None:
+    clip = tmp_path / "sample.mp4"
+    ffmpeg_utils.generate_sample_video(clip, duration=2.0)
+    assert clip.exists()
+
+    meta = ffmpeg_utils.probe_video(clip)
+    assert meta["width"] == 1280
+    assert meta["height"] == 720
+    assert meta["has_audio"] is True
+    assert meta["duration"] >= 1.8
+
+    kfs = ffmpeg_utils.extract_keyframes(clip, tmp_path / "kfs", fps=1.0)
+    assert len(kfs) >= 2
+    assert Path(kfs[0]["path"]).exists()
+
+    wav = tmp_path / "audio.wav"
+    assert ffmpeg_utils.extract_audio(clip, wav) is True
+    assert wav.exists() and wav.stat().st_size > 1000
+
+    # Background removal produces RGBA PNG
+    raw_img = tmp_path / "prop.png"
+    im = Image.new("RGB", (120, 120), (255, 255, 255))
+    for y in range(30, 90):
+        for x in range(30, 90):
+            im.putpixel((x, y), (220, 70, 40))
+    im.save(raw_img)
+    cutout = ffmpeg_utils.remove_image_background(raw_img, tmp_path / "cutout.png")
+    with Image.open(cutout) as out_im:
+        assert out_im.mode == "RGBA"
+        # Corner should become transparent
+        assert out_im.getpixel((0, 0))[3] < 40
+
+    mixed = tmp_path / "mixed.wav"
+    ffmpeg_utils.mix_audio_tracks(
+        wav,
+        wav,
+        None,
+        mixed,
+        duration=2.0,
+        dialogue_vol=1.1,
+        bg_vol=0.6,
+        pitch_semitones=2.0,
+        reverb="hall",
+    )
+    assert mixed.exists() and mixed.stat().st_size > 1000
+
+    muxed = tmp_path / "muxed.mp4"
+    ffmpeg_utils.mux_video_audio(clip, mixed, muxed)
+    mux_meta = ffmpeg_utils.probe_video(muxed)
+    assert mux_meta["width"] == 1280
+    assert mux_meta["has_audio"] is True
+
+
+def test_comfyui_workflow_templates() -> None:
+    char_var = Variable(
+        id="var_1",
+        label="Man in Green Cloak",
+        category="character",
+        color="#f59e0b",
+        edit=VariableEdit(action="replace_prompt", prompt="armored cybernetic samurai"),
+    )
+    obj_var = Variable(
+        id="var_2",
+        label="Crate",
+        category="object",
+        color="#10b981",
+        edit=VariableEdit(action="remove"),
+    )
+    assert comfyui_client.select_template(char_var) == "wan22_animate_swap.json"
+    assert comfyui_client.select_template(obj_var) == "wan22_vace_swap.json"
+
+    video_cfg = RenderVideoSettings(resolution="720p", quality="balanced", motion_strength=0.85, seed=12345)
+    for var in (char_var, obj_var):
+        tpl = comfyui_client.select_template(var)
+        params = comfyui_client.build_workflow_params(
+            source_name="source.mp4",
+            mask_name=f"mask_{var.id}.mp4",
+            reference_name="ref.png",
+            variable=var,
+            video_cfg=video_cfg,
+            fps=24.0,
+            width=1280,
+            height=720,
+            num_frames=48,
+            output_prefix=f"out_{var.id}",
+        )
+        payload = comfyui_client.build_workflow_payload(tpl, params, workflows_dir=REPO_ROOT / "workflows")
+        dumped = json.dumps(payload)
+        assert "{{" not in dumped
+        assert isinstance(payload["1"]["inputs"]["custom_width"], int)
+        assert payload["1"]["inputs"]["custom_width"] == 1280
+        assert "force_size" not in payload["1"]["inputs"]
+        assert payload["1"]["inputs"]["frame_load_cap"] % 4 == 1
+        if tpl == "wan22_vace_swap.json":
+            assert payload["6"]["inputs"]["base_precision"] == "bf16"
+            assert payload["6"]["inputs"]["quantization"] == "disabled"
+            assert payload["11"]["inputs"]["image_embeds"] == ["10", 0]
+        else:
+            assert payload["6"]["class_type"] == "OnnxDetectionModelLoader"
+            assert payload["16"]["class_type"] == "PoseAndFaceDetection"
+            assert payload["17"]["class_type"] == "DrawViTPose"
+            assert payload["18"]["class_type"] == "CLIPVisionLoader"
+            assert payload["11"]["inputs"]["force_offload"] is True
+            assert payload["11"]["inputs"]["colormatch"] == "mkl"
+            assert "mode" not in payload["11"]["inputs"]
+
+
+def test_cloud_prompt_builder(tmp_path: Path) -> None:
+    ref = tmp_path / "samurai.png"
+    Image.new("RGB", (64, 64), (200, 100, 30)).save(ref)
+
+    v1 = Variable(
+        id="var_1",
+        label="Traveler",
+        category="character",
+        color="#f59e0b",
+        edit=VariableEdit(
+            action="replace_image",
+            prompt="armored samurai",
+            reference_cutout_url="/files/samurai.png",
+        ),
+    )
+    v2 = Variable(
+        id="var_2",
+        label="Backdrop",
+        category="background",
+        color="#10b981",
+        edit=VariableEdit(action="replace_prompt", prompt="rainy neon street"),
+    )
+    plan = cloud_video_client.build_cloud_edit_prompt(
+        [v1, v2], scene_prompt="wet reflections", motion_strength=0.9, data_dir=tmp_path
+    )
+    assert "@Video1" in plan["prompt"]
+    assert "@Element1" in plan["prompt"]
+    assert len(plan["elements_paths"]) == 1
+    assert "rainy neon street" in plan["prompt"]
+    assert "wet reflections" in plan["prompt"]
+
+
+def test_discovery_prompt_not_empty() -> None:
+    prompt = vision_discover.build_discovery_prompt()
+    assert "box_2d" in prompt
+    assert "character" in prompt
+
+
+def test_fastapi_full_dry_run_lifecycle(tmp_path: Path) -> None:
+    clip = tmp_path / "input.mp4"
+    ffmpeg_utils.generate_sample_video(clip, duration=2.0)
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        workflows_dir=REPO_ROOT / "workflows",
+        dry_run=True,
+    )
+    app = create_app(settings)
+
+    with TestClient(app) as client:
+        # 1. Health & Provider Toggle
+        h = client.get("/health")
+        assert h.status_code == 200
+        assert h.json()["ffmpeg"] is True
+
+        put_cfg = client.put("/config", json={"mode": "free_local"})
+        assert put_cfg.status_code == 200
+        assert put_cfg.json()["mode"] == "free_local"
+
+        put_hybrid = client.put("/config", json={"mode": "hybrid", "dry_run": True})
+        assert put_hybrid.status_code == 200
+        assert put_hybrid.json()["mode"] == "hybrid"
+
+        # 2. Upload Video
+        with clip.open("rb") as fh:
+            up = client.post("/jobs/upload", files={"file": ("demo.mp4", fh, "video/mp4")})
+        assert up.status_code == 200
+        job = up.json()
+        job_id = job["id"]
+        assert job["video"]["width"] == 1280
+        assert len(job["keyframes"]) >= 2
+        assert job["audio_url"] is not None
+
+        # 3. Auto Variable Discovery + Tracking
+        disc = client.post(f"/jobs/{job_id}/discover", json={})
+        assert disc.status_code == 200
+        ready_job = _poll_until_settled(client, job_id)
+        assert ready_job["status"] == "ready"
+        assert len(ready_job["variables"]) >= 2
+
+        first_var = ready_job["variables"][0]
+        assert first_var["mask_url"]
+        assert first_var["overlay_url"]
+        mask_resp = client.get(first_var["mask_url"])
+        assert mask_resp.status_code == 200
+
+        # 4. Point-Prompted Add Variable
+        pt_resp = client.post(
+            f"/jobs/{job_id}/add-point-variable",
+            json={"sec": 0.5, "x": 0.65, "y": 0.55, "label": "Orange Crate", "category": "object"},
+        )
+        assert pt_resp.status_code == 200
+        pt_var = pt_resp.json()
+        assert pt_var["source"] == "point"
+        assert pt_var["mask_url"]
+
+        # 5. Patch Variable & Upload Reference Cutout
+        patch_resp = client.patch(
+            f"/jobs/{job_id}/variables/{first_var['id']}",
+            json={
+                "edit": {
+                    "action": "replace_prompt",
+                    "prompt": "armored cybernetic samurai",
+                    "feather": 12.0,
+                }
+            },
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["edit"]["action"] == "replace_prompt"
+
+        ref_png = tmp_path / "ref.png"
+        Image.new("RGB", (96, 96), (255, 255, 255)).save(ref_png)
+        with ref_png.open("rb") as rfh:
+            ref_resp = client.post(
+                f"/jobs/{job_id}/variables/{pt_var['id']}/reference",
+                files={"file": ("ref.png", rfh, "image/png")},
+            )
+        assert ref_resp.status_code == 200
+        assert ref_resp.json()["edit"]["reference_cutout_url"] is not None
+
+        # 6. Transcribe Audio
+        tr_resp = client.post(f"/jobs/{job_id}/audio/transcribe")
+        assert tr_resp.status_code == 200
+        assert len(tr_resp.json()["segments"]) >= 1
+
+        # 7. Render with modified variable + Audio Studio FX
+        render_resp = client.post(
+            f"/jobs/{job_id}/render",
+            json={
+                "video": {
+                    "resolution": "480p",
+                    "quality": "draft",
+                    "motion_strength": 0.85,
+                    "scene_prompt": "golden hour atmosphere",
+                    "seed": 424242,
+                    "seed_locked": True,
+                },
+                "audio": {
+                    "mode": "modify",
+                    "separate_stems": True,
+                    "edited_script": "Cybernetic traveler crosses the studio.",
+                    "segments": [],
+                    "voice": "af_heart",
+                    "music_layer_url": None,
+                    "dialogue_volume": 1.0,
+                    "background_volume": 0.6,
+                    "music_volume": 0.4,
+                    "pitch_semitones": 2.0,
+                    "reverb": "hall",
+                },
+            },
+        )
+        assert render_resp.status_code == 200
+        done_job = _poll_until_settled(client, job_id, timeout_sec=60.0)
+        assert done_job["status"] == "done", done_job.get("error")
+        assert done_job["output_url"] is not None
+
+        # Verify output MP4 is downloadable and valid
+        out_resp = client.get(done_job["output_url"])
+        assert out_resp.status_code == 200
+        rendered_file = tmp_path / "downloaded_final.mp4"
+        rendered_file.write_bytes(out_resp.content)
+        out_meta = ffmpeg_utils.probe_video(rendered_file)
+        assert out_meta["height"] == 480
+        assert out_meta["has_audio"] is True
+
+
+def test_installer_scripts_cli_smoke(tmp_path: Path) -> None:
+    env_out = tmp_path / ".env"
+    web_env_out = tmp_path / ".env.local"
+    proc1 = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "configure_keys.py"),
+            "--non-interactive",
+            "--mode",
+            "hybrid",
+            "--env-path",
+            str(env_out),
+            "--web-env-path",
+            str(web_env_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "VARCUT_MODE=hybrid" in env_out.read_text()
+    assert "NEXT_PUBLIC_WORKER_URL=" in web_env_out.read_text()
+    assert "mode=hybrid" in proc1.stdout
+
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "download_models.py"),
+            "--dry-run",
+            "--vram-gb",
+            "12",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "12GB" in proc2.stdout
+    assert "sam2.1_hiera_small.pt" in proc2.stdout
+    assert "Wan2.2-VACE-Fun-A14B" in proc2.stdout
+    assert "Wan2.2-Animate-14B-Q5_K_M.gguf" in proc2.stdout
+
+
+def test_fal_and_runway_aleph2_http_contracts(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import httpx
+
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"x" * 256)
+    ref = tmp_path / "ref.png"
+    Image.new("RGB", (32, 32), (10, 120, 220)).save(ref)
+
+    seen_requests: list[tuple[str, str, dict | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body = json.loads(request.content.decode()) if request.headers.get("content-type", "").startswith("application/json") and request.content else None
+        seen_requests.append((request.method, url, body))
+        if url == "https://rest.fal.ai/storage/upload/initiate?storage_type=gcs":
+            return httpx.Response(200, json={"upload_url": "https://storage.googleapis.com/fal-test/put", "file_url": f"https://v3.fal.media/files/{body['file_name']}"})
+        if url == "https://storage.googleapis.com/fal-test/put":
+            return httpx.Response(200)
+        if url == "https://queue.fal.run/status/1":
+            return httpx.Response(200, json={"status": "COMPLETED"})
+        if url == "https://queue.fal.run/resp/1":
+            return httpx.Response(200, json={"video": {"url": "https://v3.fal.media/out.mp4"}})
+        if url.startswith("https://queue.fal.run/"):
+            return httpx.Response(200, json={"status_url": "https://queue.fal.run/status/1", "response_url": "https://queue.fal.run/resp/1"})
+        if url == "https://v3.fal.media/out.mp4":
+            return httpx.Response(200, content=b"fal-mp4-bytes")
+        if url == "https://api.dev.runwayml.com/v1/uploads":
+            return httpx.Response(200, json={"runwayUri": "runway://ephemeral/123", "uploadUrl": "https://s3.runway.test/up", "fields": {"key": "k"}})
+        if url == "https://s3.runway.test/up":
+            return httpx.Response(204)
+        if url == "https://api.dev.runwayml.com/v1/video_to_video":
+            return httpx.Response(200, json={"id": "rw-task-1"})
+        if url == "https://api.dev.runwayml.com/v1/tasks/rw-task-1":
+            return httpx.Response(200, json={"status": "SUCCEEDED", "output": ["https://cdn.runway.test/out.mp4"]})
+        if url == "https://cdn.runway.test/out.mp4":
+            return httpx.Response(200, content=b"runway-mp4-bytes")
+        raise AssertionError(f"Unexpected URL: {request.method} {url}")
+
+    transport = httpx.MockTransport(handler)
+    orig_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: orig_async_client(
+            transport=transport,
+            trust_env=False,
+            **{k: v for k, v in kw.items() if k not in ("transport", "trust_env")},
+        ),
+    )
+    async def _fast_sleep(_: float) -> None:
+        return None
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+    monkeypatch.setenv("FAL_KEY", "test-fal-key")
+    monkeypatch.setenv("RUNWAY_API_SECRET", "test-rw-secret")
+    monkeypatch.setattr(cloud_video_client, "RUNWAY_DATA_URI_MAX_BYTES", 100)  # force /v1/uploads for video
+    monkeypatch.setattr(cloud_video_client.settings, "runway_model", "aleph2")
+    monkeypatch.setattr(cloud_video_client.settings, "fal_model", "fal-ai/kling-video/o1/video-to-video/edit")
+
+    var = Variable(
+        id="var_1",
+        label="Hero",
+        category="character",
+        color="#f59e0b",
+        first_seen_sec=1.25,
+        edit=VariableEdit(action="replace_image", prompt="knight", reference_cutout_url="/files/ref.png"),
+    )
+
+    fal_out = asyncio.run(
+        cloud_video_client.run_fal_edit(
+            vid, [var], RenderVideoSettings(), keep_audio=True, out_video=tmp_path / "fal_out.mp4", data_dir=tmp_path
+        )
+    )
+    assert fal_out.read_bytes() == b"fal-mp4-bytes"
+    assert any(u == "https://rest.fal.ai/storage/upload/initiate?storage_type=gcs" for _, u, _ in seen_requests)
+
+    rw_out = asyncio.run(
+        cloud_video_client.run_runway_aleph_edit(
+            vid, [var], RenderVideoSettings(), out_video=tmp_path / "rw_out.mp4", data_dir=tmp_path
+        )
+    )
+    assert rw_out.read_bytes() == b"runway-mp4-bytes"
+    v2v_calls = [b for m, u, b in seen_requests if m == "POST" and u.endswith("/v1/video_to_video")]
+    assert len(v2v_calls) == 1
+    assert v2v_calls[0]["model"] == "aleph2"
+    assert v2v_calls[0]["videoUri"] == "runway://ephemeral/123"
+    assert v2v_calls[0]["keyframes"][0]["seconds"] == 1.25
+

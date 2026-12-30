@@ -18,10 +18,11 @@ RUNWAY_DATA_URI_MAX_BYTES = 4_500_000  # Runway inline data URIs cap at 5 MB; us
 
 
 def _resolve_ref_path(var: Variable, data_dir: Path) -> Path | None:
+    root = data_dir.resolve()
     for candidate in (var.edit.reference_cutout_url, var.edit.reference_image_url):
         if candidate and candidate.startswith("/files/"):
-            p = (data_dir / candidate.removeprefix("/files/")).resolve()
-            if p.exists():
+            p = (root / candidate.removeprefix("/files/")).resolve()
+            if p.is_relative_to(root) and p.exists():
                 return p
     return None
 

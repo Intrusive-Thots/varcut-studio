@@ -147,7 +147,7 @@ export function AudioStudio({
                   htmlFor="voice-select"
                   className="text-[11px] text-studio-muted"
                 >
-                  Synthesis Voice (Kokoro-82M / Qwen3-TTS / ElevenLabs)
+                  Synthesis Voice (Kokoro-82M / ElevenLabs)
                 </label>
                 <select
                   id="voice-select"

@@ -7,14 +7,25 @@ import type { Job } from "../lib/types";
 
 interface BeforeAfterPlayerProps {
   job: Job;
+  splitPct?: number;
+  onSplitChange?: (pct: number) => void;
 }
 
-export function BeforeAfterPlayer({ job }: BeforeAfterPlayerProps) {
+export function BeforeAfterPlayer({
+  job,
+  splitPct: controlledSplit,
+  onSplitChange,
+}: BeforeAfterPlayerProps) {
   const beforeRef = useRef<HTMLVideoElement | null>(null);
   const afterRef = useRef<HTMLVideoElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  const [splitPct, setSplitPct] = useState(50);
+  const [internalSplit, setInternalSplit] = useState(50);
+  const splitPct = controlledSplit ?? internalSplit;
+  const setSplitPct = (val: number) => {
+    if (onSplitChange) onSplitChange(val);
+    else setInternalSplit(val);
+  };
   const [dragging, setDragging] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -144,8 +155,8 @@ export function BeforeAfterPlayer({ job }: BeforeAfterPlayerProps) {
               updateSplitFromClientX(e.clientX);
             }}
             onKeyDown={(e) => {
-              if (e.key === "ArrowLeft") setSplitPct((p) => Math.max(2, p - 4));
-              if (e.key === "ArrowRight") setSplitPct((p) => Math.min(98, p + 4));
+              if (e.key === "ArrowLeft") setSplitPct(Math.max(2, splitPct - 4));
+              if (e.key === "ArrowRight") setSplitPct(Math.min(98, splitPct + 4));
             }}
             style={{ left: `${splitPct}%` }}
             className="absolute inset-y-0 z-10 w-6 -translate-x-1/2 cursor-ew-resize outline-none"

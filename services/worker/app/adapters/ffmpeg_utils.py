@@ -349,11 +349,12 @@ def apply_fallback_visual_pass(
     color_match = max(0.0, min(1.0, float(var.edit.color_match)))
     sat_boost = round(1.45 - 0.30 * color_match, 3)
 
+    root = data_dir.resolve()
     ref_file: Path | None = None
     for candidate_url in (var.edit.reference_cutout_url, var.edit.reference_image_url):
         if candidate_url and candidate_url.startswith("/files/"):
-            p = (data_dir / candidate_url.removeprefix("/files/")).resolve()
-            if p.exists():
+            p = (root / candidate_url.removeprefix("/files/")).resolve()
+            if p.is_relative_to(root) and p.exists():
                 ref_file = p
                 break
 
@@ -362,6 +363,27 @@ def apply_fallback_visual_pass(
     src_h = max(2, int(meta.get("height") or 720))
     target_w = max(2, int(round((src_w / src_h) * target_h / 2)) * 2)
     src_fps = max(1.0, float(meta.get("fps") or 24.0))
+
+    if action == "keep":
+        _run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(input_video),
+                "-an",
+                "-vf",
+                f"scale={target_w}:{target_h},setsar=1,format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-pix_fmt",
+                "yuv420p",
+                str(out_video),
+            ]
+        )
+        return out_video
 
     if mask_video is None or not mask_video.exists():
         # Simple global pass
@@ -401,9 +423,16 @@ def apply_fallback_visual_pass(
     else:
         edit_chain = f"hue=h={hue_angle}:s={max(1.0, sat_boost - 0.12):.3f},eq=contrast=1.08:brightness=0.03"
 
+    # Replicate the 0..255 gray mask into Y, U, and V planes directly so maskedmerge never auto-inserts
+    # gray(pc)->yuv420p(tv) scaling (which leaves U=V=128 and leaks 50% chroma outside the mask).
+    chroma_w = max(2, target_w // 2)
+    chroma_h = max(2, target_h // 2)
     mask_filter = (
         f"[1:v]fps={src_fps:.3f},scale={target_w}:{target_h},setsar=1,format=gray,"
-        f"gblur=sigma={blur_sigma},lut=y='val*{mask_strength:.3f}'[m];"
+        f"gblur=sigma={blur_sigma},lut=y='val*{mask_strength:.3f}',split=3[my][mu][mv];"
+        f"[mu]scale={chroma_w}:{chroma_h}[mu2];"
+        f"[mv]scale={chroma_w}:{chroma_h}[mv2];"
+        f"[my][mu2][mv2]mergeplanes=0x001020:yuv420p[m];"
     )
 
     # Build filter_complex using maskedmerge with feathered mask scaled to exact video size & fps

@@ -596,4 +596,104 @@ def test_upload_enforces_max_upload_mb(tmp_path: Path) -> None:
     assert resp.status_code == 413
 
 
+def test_fallback_maskedmerge_no_chroma_leak_and_keep(tmp_path: Path) -> None:
+    """mask_strength=0.0 and action=keep must preserve source RGB without chroma leak."""
+    import numpy as np
+    from PIL import Image
+
+    def _mean_rgb(video_path: Path) -> np.ndarray:
+        png = tmp_path / f"{video_path.stem}.png"
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(video_path), "-frames:v", "1", str(png)],
+            check=True, capture_output=True, text=True,
+        )
+        return np.array(Image.open(png).convert("RGB"), dtype=np.float32).mean(axis=(0, 1))
+
+    src = tmp_path / "solid.mp4"
+    mask = tmp_path / "white_mask.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=#1f7a5c:s=320x180:r=24:d=0.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(src),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=white:s=320x180:r=24:d=0.5",
+            "-vf", "format=gray", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(mask),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    src_rgb = _mean_rgb(src)
+
+    var_zero = Variable(
+        id="v1", label="Obj", category="object", color="#38bdf8",
+        edit=VariableEdit(action="replace_prompt", prompt="crimson cube", mask_strength=0.0, feather=0.0),
+    )
+    out_zero = tmp_path / "out_zero.mp4"
+    ffmpeg_utils.apply_fallback_visual_pass(src, mask, var_zero, RenderVideoSettings(resolution="480p"), out_zero, tmp_path)
+    assert np.abs(_mean_rgb(out_zero) - src_rgb).mean() < 3.0
+
+    var_full = var_zero.model_copy(deep=True)
+    var_full.edit.mask_strength = 1.0
+    out_full = tmp_path / "out_full.mp4"
+    ffmpeg_utils.apply_fallback_visual_pass(src, mask, var_full, RenderVideoSettings(resolution="480p"), out_full, tmp_path)
+    assert np.abs(_mean_rgb(out_full) - src_rgb).mean() > 10.0
+
+    var_keep = Variable(
+        id="v2", label="Obj", category="object", color="#38bdf8",
+        edit=VariableEdit(action="keep", prompt="ignored"),
+    )
+    out_keep = tmp_path / "out_keep.mp4"
+    ffmpeg_utils.apply_fallback_visual_pass(src, mask, var_keep, RenderVideoSettings(resolution="480p"), out_keep, tmp_path)
+    assert np.abs(_mean_rgb(out_keep) - src_rgb).mean() < 3.0
+
+
+def test_upload_reference_audio_and_corrupt_cleanup(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    data_dir = tmp_path / "data"
+    cfg = Settings(data_dir=data_dir, dry_run=True)
+    client = TestClient(create_app(cfg))
+
+    # Corrupt video upload -> 400, no leaked job dir, no temp path in detail
+    bad_vid = client.post("/jobs/upload", files={"file": ("bad.mp4", b"not a video", "video/mp4")})
+    assert bad_vid.status_code == 400
+    assert str(tmp_path) not in bad_vid.json()["detail"]
+    jobs_dir = data_dir / "jobs"
+    assert not jobs_dir.exists() or list(jobs_dir.iterdir()) == []
+
+    # Sample job + invalid reference image + invalid audio layer
+    sample = client.post("/jobs/sample").json()
+    jid = sample["id"]
+    pt = client.post(f"/jobs/{jid}/add-point-variable", json={"sec": 0.5, "x": 0.5, "y": 0.5}).json()
+    vid = pt["id"]
+
+    bad_ref = client.post(
+        f"/jobs/{jid}/variables/{vid}/reference",
+        files={"file": ("fake.png", b"not an image", "image/png")},
+    )
+    assert bad_ref.status_code == 400
+    assert not (data_dir / "jobs" / jid / "refs" / f"{vid}_raw.png").exists()
+
+    bad_audio = client.post(
+        f"/jobs/{jid}/audio/layer",
+        files={"file": ("fake.mp3", b"plain text", "audio/mpeg")},
+    )
+    assert bad_audio.status_code == 400
+    audio_dir = data_dir / "jobs" / jid / "audio_work"
+    assert not audio_dir.exists() or list(audio_dir.iterdir()) == []
+
+
+def test_vision_discover_truncated_json_recovery() -> None:
+    truncated = '[{"label": "Host", "category": "character", "keyframe_index": 0, "box_2d": [100, 100, 800, 500]}, {"label": "Cut'
+    items = vision_discover._extract_json_array(truncated)
+    assert len(items) == 1
+    assert items[0]["label"] == "Host"
+
+
+
 

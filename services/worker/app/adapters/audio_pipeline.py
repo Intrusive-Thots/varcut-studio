@@ -267,8 +267,9 @@ async def process_job_audio(
 
     music_path: Path | None = None
     if audio_cfg.music_layer_url and audio_cfg.music_layer_url.startswith("/files/"):
-        candidate = (data_dir / audio_cfg.music_layer_url.removeprefix("/files/")).resolve()
-        if candidate.exists():
+        root = data_dir.resolve()
+        candidate = (root / audio_cfg.music_layer_url.removeprefix("/files/")).resolve()
+        if candidate.is_relative_to(root) and candidate.exists():
             music_path = candidate
 
     mixed_wav = audio_work / "mixed.wav"

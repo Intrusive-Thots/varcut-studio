@@ -78,37 +78,42 @@ export default function HomePage() {
                       id="tab-edit-stage"
                       type="button"
                       onClick={() => studio.setActiveTab("edit")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                         studio.activeTab === "edit"
                           ? "bg-studio-elevated text-studio-text shadow-sm ring-1 ring-white/10"
                           : "text-studio-muted hover:text-studio-text"
                       }`}
                     >
-                      <Film className="h-3.5 w-3.5 text-accent" />
-                      Edit &amp; Masks
+                      <Film className="h-3.5 w-3.5 shrink-0 text-accent" />
+                      <span>Edit &amp; Masks</span>
                     </button>
                     <button
                       id="tab-compare-stage"
                       type="button"
                       onClick={() => studio.setActiveTab("compare")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                      className={`inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                         studio.activeTab === "compare"
                           ? "bg-studio-elevated text-studio-text shadow-sm ring-1 ring-white/10"
                           : "text-studio-muted hover:text-studio-text"
                       }`}
                     >
-                      <Columns2 className="h-3.5 w-3.5 text-accent" />
-                      Before / After Compare
+                      <Columns2 className="h-3.5 w-3.5 shrink-0 text-accent" />
+                      <span className="sm:hidden">Compare</span>
+                      <span className="hidden sm:inline">Before / After Compare</span>
                     </button>
                   </div>
-                  <span className="pr-2 font-mono text-[11px] text-emerald-400">
+                  <span className="hidden pr-2 font-mono text-[11px] whitespace-nowrap text-emerald-400 sm:inline">
                     final.mp4 ready
                   </span>
                 </div>
               )}
 
               {hasOutput && studio.activeTab === "compare" ? (
-                <BeforeAfterPlayer job={job} />
+                <BeforeAfterPlayer
+                  job={job}
+                  splitPct={studio.compareSplit}
+                  onSplitChange={studio.setCompareSplit}
+                />
               ) : (
                 <VideoStage
                   job={job}

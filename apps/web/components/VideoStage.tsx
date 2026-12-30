@@ -295,7 +295,7 @@ export function VideoStage({
           {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
         </button>
 
-        <span className="w-24 shrink-0 font-mono text-xs text-studio-muted">
+        <span className="shrink-0 whitespace-nowrap font-mono text-xs tabular-nums text-studio-muted">
           {formatTime(currentTime)}{" "}
           <span className="text-studio-dim">/ {formatTime(duration)}</span>
         </span>

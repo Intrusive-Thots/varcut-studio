@@ -45,11 +45,23 @@ def _extract_json_array(raw: str) -> list[dict]:
     fence = re.search(r"```(?:json)?\s*(.*?)```", cleaned, re.DOTALL)
     if fence:
         cleaned = fence.group(1).strip()
+    raw_cleaned = cleaned
     start = cleaned.find("[")
     end = cleaned.rfind("]")
-    if start != -1 and end > start:
-        cleaned = cleaned[start : end + 1]
-    parsed = json.loads(cleaned)
+    candidate = cleaned[start : end + 1] if (start != -1 and end > start) else cleaned
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        # Recover complete top-level JSON objects from the full text if the VLM truncated the trailing array.
+        recovered: list[dict] = []
+        for match in re.finditer(r"\{[^{}]*\}", raw_cleaned):
+            try:
+                obj = json.loads(match.group(0))
+                if isinstance(obj, dict) and "label" in obj:
+                    recovered.append(obj)
+            except json.JSONDecodeError:
+                continue
+        parsed = recovered
     if isinstance(parsed, dict):
         parsed = parsed.get("variables") or parsed.get("entities") or []
     if not isinstance(parsed, list):

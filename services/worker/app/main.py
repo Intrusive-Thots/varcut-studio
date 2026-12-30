@@ -185,7 +185,11 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         try:
             return await asyncio.to_thread(_ingest_video_sync, job_id, dest, file.filename or f"source{suffix}")
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid video file: {exc}") from exc
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or unreadable video file. Upload a valid MP4, MOV, WebM, MKV, or M4V clip.",
+            ) from exc
 
     @app.post("/jobs/sample", response_model=Job)
     async def create_sample_job() -> Job:
@@ -273,17 +277,34 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         target = next((v for v in job.variables if v.id == var_id), None)
         if target is None:
             raise HTTPException(status_code=404, detail=f"Variable {var_id} not found")
+        suffix = Path(file.filename or "ref.png").suffix.lower() or ".png"
+        if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
+            raise HTTPException(status_code=400, detail="Unsupported image format. Use PNG, JPG, WebP, or BMP.")
+        max_ref_bytes = 25 * 1024 * 1024
         refs_dir = store.job_dir(job_id) / "refs"
         refs_dir.mkdir(parents=True, exist_ok=True)
-        suffix = Path(file.filename or "ref.png").suffix.lower() or ".png"
         raw_path = refs_dir / f"{var_id}_raw{suffix}"
         cutout_path = refs_dir / f"{var_id}_cutout.png"
-        data = await file.read()
-        if not data:
-            raise HTTPException(status_code=400, detail="Uploaded reference image is empty")
-        raw_path.write_bytes(data)
-        allow_ml = not bool(cfg_store.get().get("dry_run"))
-        await asyncio.to_thread(ffmpeg_utils.remove_image_background, raw_path, cutout_path, allow_ml=allow_ml)
+        total = 0
+        try:
+            with raw_path.open("wb") as fh:
+                while chunk := await file.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > max_ref_bytes:
+                        raise HTTPException(status_code=413, detail="Reference image exceeds maximum size (25 MB).")
+                    fh.write(chunk)
+            if total == 0:
+                raise HTTPException(status_code=400, detail="Uploaded reference image is empty")
+            allow_ml = not bool(cfg_store.get().get("dry_run"))
+            await asyncio.to_thread(ffmpeg_utils.remove_image_background, raw_path, cutout_path, allow_ml=allow_ml)
+        except HTTPException:
+            raw_path.unlink(missing_ok=True)
+            cutout_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            raw_path.unlink(missing_ok=True)
+            cutout_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Invalid or unreadable reference image.") from exc
         target.edit.reference_image_url = _rel_url(raw_path, cfg_settings.data_dir)
         target.edit.reference_cutout_url = _rel_url(cutout_path, cfg_settings.data_dir)
         if target.edit.action == "keep":
@@ -310,14 +331,32 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @app.post("/jobs/{job_id}/audio/layer")
     async def upload_audio_layer(job_id: str, file: UploadFile = File(...)) -> dict[str, str]:
         _require_job(job_id)
+        suffix = Path(file.filename or "layer.mp3").suffix.lower() or ".mp3"
+        if suffix not in {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"}:
+            raise HTTPException(status_code=400, detail="Unsupported audio format. Use MP3, WAV, M4A, AAC, OGG, or FLAC.")
+        max_audio_bytes = 100 * 1024 * 1024
         audio_dir = store.job_dir(job_id) / "audio_work"
         audio_dir.mkdir(parents=True, exist_ok=True)
-        suffix = Path(file.filename or "layer.mp3").suffix.lower() or ".mp3"
         dest = audio_dir / f"layer_{uuid.uuid4().hex[:6]}{suffix}"
-        data = await file.read()
-        if not data:
-            raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
-        dest.write_bytes(data)
+        total = 0
+        try:
+            with dest.open("wb") as fh:
+                while chunk := await file.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > max_audio_bytes:
+                        raise HTTPException(status_code=413, detail="Audio file exceeds maximum size (100 MB).")
+                    fh.write(chunk)
+            if total == 0:
+                raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
+            meta = await asyncio.to_thread(ffmpeg_utils.probe_video, dest)
+            if not meta.get("has_audio"):
+                raise HTTPException(status_code=400, detail="Uploaded file does not contain a valid audio stream.")
+        except HTTPException:
+            dest.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="Invalid or unreadable audio file.") from exc
         return {"url": _rel_url(dest, cfg_settings.data_dir)}
 
     @app.post("/jobs/{job_id}/render", response_model=Job)

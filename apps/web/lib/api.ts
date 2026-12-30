@@ -27,7 +27,19 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     let detail = `HTTP ${res.status}`;
     try {
       const data = await res.json();
-      detail = data.detail || detail;
+      if (typeof data.detail === "string" && data.detail) {
+        detail = data.detail;
+      } else if (Array.isArray(data.detail)) {
+        const msgs = data.detail
+          .map((item: { loc?: unknown[]; msg?: string }) => {
+            const field = Array.isArray(item.loc)
+              ? item.loc.slice(1).join(".")
+              : "";
+            return field && item.msg ? `${field}: ${item.msg}` : item.msg || "";
+          })
+          .filter(Boolean);
+        if (msgs.length > 0) detail = msgs.join("; ");
+      }
     } catch {
       const txt = await res.text();
       if (txt) detail = txt;

@@ -44,6 +44,7 @@ export function useStudio() {
   const [job, setJob] = useState<Job | null>(null);
   const [selectedVarId, setSelectedVarId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"edit" | "compare">("edit");
+  const [compareSplit, setCompareSplit] = useState<number>(50);
   const [uploading, setUploading] = useState(false);
   const [addingPoint, setAddingPoint] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -57,16 +58,21 @@ export function useStudio() {
   );
 
   const patchTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const pendingPatches = useRef<
+    Record<string, { label?: string; category?: Category; edit?: Partial<VariableEdit> }>
+  >({});
   const unsubRef = useRef<(() => void) | null>(null);
   const prevStatusRef = useRef<string | null>(null);
 
-  const refreshHealth = useCallback(async () => {
+  const refreshHealth = useCallback(async (): Promise<boolean> => {
     try {
       const h = await api.getHealth();
       setHealth(h);
       setWorkerOnline(true);
+      return true;
     } catch {
       setWorkerOnline(false);
+      return false;
     }
   }, []);
 
@@ -99,17 +105,19 @@ export function useStudio() {
     );
   }, []);
 
-  // Initial mount: check health & restore last job from localStorage
+  // Initial mount: check health & only restore last job once worker is reachable
   useEffect(() => {
-    void refreshHealth();
-    const healthInterval = setInterval(() => void refreshHealth(), 12000);
-
-    const savedId =
-      typeof window !== "undefined" ? localStorage.getItem(LAST_JOB_KEY) : null;
-    if (savedId) {
+    const timersRef = patchTimers.current;
+    let cancelled = false;
+    void refreshHealth().then((online) => {
+      if (cancelled || !online) return;
+      const savedId =
+        typeof window !== "undefined" ? localStorage.getItem(LAST_JOB_KEY) : null;
+      if (!savedId) return;
       void api
         .getJob(savedId)
         .then((loaded) => {
+          if (cancelled) return;
           setJob(loaded);
           prevStatusRef.current = loaded.status;
           if (loaded.variables.length > 0) {
@@ -134,12 +142,14 @@ export function useStudio() {
             localStorage.removeItem(LAST_JOB_KEY);
           }
         });
-    }
+    });
+    const healthInterval = setInterval(() => void refreshHealth(), 12000);
 
     return () => {
+      cancelled = true;
       clearInterval(healthInterval);
       if (unsubRef.current) unsubRef.current();
-      Object.values(patchTimers.current).forEach(clearTimeout);
+      Object.values(timersRef).forEach(clearTimeout);
     };
   }, [refreshHealth, watchJobStatus]);
 
@@ -284,11 +294,31 @@ export function useStudio() {
         };
       });
 
+      // Merge queued patch fields per variable so rapid edits never overwrite each other
+      const prevPending = pendingPatches.current[varId] || {};
+      const mergedPatch: {
+        label?: string;
+        category?: Category;
+        edit?: Partial<VariableEdit>;
+      } = {
+        ...prevPending,
+        ...(patch.label !== undefined ? { label: patch.label } : {}),
+        ...(patch.category !== undefined ? { category: patch.category } : {}),
+        ...(patch.edit
+          ? { edit: { ...(prevPending.edit || {}), ...patch.edit } }
+          : {}),
+      };
+      pendingPatches.current[varId] = mergedPatch;
+
       if (patchTimers.current[varId]) {
         clearTimeout(patchTimers.current[varId]);
       }
       patchTimers.current[varId] = setTimeout(() => {
-        void api.patchVariable(jobId, varId, patch).catch((e) => {
+        const toSend = pendingPatches.current[varId];
+        delete pendingPatches.current[varId];
+        delete patchTimers.current[varId];
+        if (!toSend) return;
+        void api.patchVariable(jobId, varId, toSend).catch((e) => {
           setErrorBanner(e instanceof Error ? e.message : "Failed saving variable");
         });
       }, 400);
@@ -299,6 +329,11 @@ export function useStudio() {
   const handleDeleteVariable = useCallback(
     async (varId: string) => {
       if (!job) return;
+      if (patchTimers.current[varId]) {
+        clearTimeout(patchTimers.current[varId]);
+        delete patchTimers.current[varId];
+      }
+      delete pendingPatches.current[varId];
       try {
         await api.deleteVariable(job.id, varId);
         setJob((prev) => {
@@ -403,6 +438,9 @@ export function useStudio() {
       unsubRef.current();
       unsubRef.current = null;
     }
+    Object.values(patchTimers.current).forEach(clearTimeout);
+    patchTimers.current = {};
+    pendingPatches.current = {};
     if (typeof window !== "undefined") {
       localStorage.removeItem(LAST_JOB_KEY);
     }
@@ -410,6 +448,7 @@ export function useStudio() {
     setJob(null);
     setSelectedVarId(null);
     setActiveTab("edit");
+    setCompareSplit(50);
     setErrorBanner(null);
     setVideoSettings(DEFAULT_VIDEO_SETTINGS);
     setAudioSettings(DEFAULT_AUDIO_SETTINGS);
@@ -423,6 +462,8 @@ export function useStudio() {
     setSelectedVarId,
     activeTab,
     setActiveTab,
+    compareSplit,
+    setCompareSplit,
     uploading,
     addingPoint,
     transcribing,

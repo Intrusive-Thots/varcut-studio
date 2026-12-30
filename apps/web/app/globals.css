@@ -111,3 +111,12 @@ input[type="range"].studio-slider::-moz-range-thumb {
 ::-webkit-scrollbar-thumb:hover {
   background: #374050;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-shimmer::after {
+    animation: none;
+  }
+  input[type="range"].studio-slider::-webkit-slider-thumb {
+    transition: none;
+  }
+}

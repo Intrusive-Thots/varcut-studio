@@ -18,7 +18,6 @@ const VOICE_OPTIONS = [
   { value: "af_heart", label: "Kokoro-82M · Heart (US F)" },
   { value: "am_adam", label: "Kokoro-82M · Adam (US M)" },
   { value: "bf_emma", label: "Kokoro-82M · Emma (UK F)" },
-  { value: "qwen3_clone", label: "Qwen3-TTS · Source Voice Clone" },
   { value: "elevenlabs_rachel", label: "ElevenLabs · Rachel" },
   { value: "elevenlabs_adam", label: "ElevenLabs · Adam" },
   { value: "elevenlabs_bella", label: "ElevenLabs · Bella" },

@@ -127,6 +127,27 @@ def _categorize_label(label: str) -> str:
     return "object"
 
 
+def _transformers_dtype_kwarg(vlm_dtype):
+    """Use `dtype` on transformers >= 4.56 and `torch_dtype` on older releases."""
+    try:
+        import transformers  # type: ignore
+
+        parts = str(getattr(transformers, "__version__", "0.0")).split(".")[:2]
+        major, minor = int(parts[0]), int("".join(ch for ch in parts[1] if ch.isdigit()) or 0)
+        if (major, minor) >= (4, 56):
+            return {"dtype": vlm_dtype}
+    except Exception:
+        pass
+    return {"torch_dtype": vlm_dtype}
+
+
+def _release_device_cache(torch_mod, device: str) -> None:
+    if device == "xpu" and hasattr(torch_mod, "xpu"):
+        torch_mod.xpu.empty_cache()
+    elif device == "cuda":
+        torch_mod.cuda.empty_cache()
+
+
 def _run_local_vlm_sync(keyframes: list[dict]) -> list[dict]:
     import torch
     from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor  # type: ignore
@@ -134,73 +155,90 @@ def _run_local_vlm_sync(keyframes: list[dict]) -> list[dict]:
     model_id = settings.local_vlm
     local_dir = settings.models_dir / "vlm" / Path(model_id).name
     source = str(local_dir) if (local_dir / "config.json").exists() else model_id
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cuda" if torch.cuda.is_available() else ("xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cpu")
+    use_low_prec = device in ("cuda", "xpu")
+    vlm_dtype = torch.float16 if device == "xpu" else (torch.bfloat16 if device == "cuda" else torch.float32)
+    dtype_kwarg = _transformers_dtype_kwarg(vlm_dtype)
 
     first_img = Image.open(keyframes[0]["path"]).convert("RGB")
-    if max(first_img.size) > 640:
+    max_dim = 448 if device == "xpu" else 640
+    if max(first_img.size) > max_dim:
         first_img = first_img.copy()
-        first_img.thumbnail((640, 640), Image.BILINEAR)
+        first_img.thumbnail((max_dim, max_dim), Image.BILINEAR)
 
     if "florence" in model_id.lower():
         processor = AutoProcessor.from_pretrained(source, trust_remote_code=True)
         model = AutoModelForCausalLM.from_pretrained(
             source,
-            torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
             low_cpu_mem_usage=True,
             trust_remote_code=True,
-        ).to(device)
-        task = "<OD>"
-        inputs = processor(text=task, images=first_img, return_tensors="pt").to(
-            device, torch.bfloat16 if device == "cuda" else torch.float32
-        )
-        with torch.inference_mode():
-            out_ids = model.generate(
-                input_ids=inputs["input_ids"],
-                pixel_values=inputs["pixel_values"],
-                max_new_tokens=256,
-                num_beams=2,
+            **dtype_kwarg,
+        ).to(device).eval()
+        try:
+            task = "<OD>"
+            inputs = processor(text=task, images=first_img, return_tensors="pt").to(
+                device, vlm_dtype if use_low_prec else torch.float32
             )
-        decoded = processor.batch_decode(out_ids, skip_special_tokens=False)[0]
-        parsed = processor.post_process_generation(decoded, task=task, image_size=first_img.size).get(task, {})
-        w, h = first_img.size
-        items: list[dict] = []
-        for bbox, lbl in zip(parsed.get("bboxes", [])[:6], parsed.get("labels", [])[:6]):
-            x0, y0, x1, y1 = bbox
-            items.append(
-                {
-                    "label": str(lbl or "Detected Object").title()[:60],
-                    "category": _categorize_label(str(lbl)),
-                    "keyframe_index": 0,
-                    "box_2d": _normalize_box([y0 / h * 1000, x0 / w * 1000, y1 / h * 1000, x1 / w * 1000]),
-                }
-            )
-        return items
+            with torch.inference_mode():
+                out_ids = model.generate(
+                    input_ids=inputs["input_ids"],
+                    pixel_values=inputs["pixel_values"],
+                    max_new_tokens=256,
+                    num_beams=2,
+                )
+            decoded = processor.batch_decode(out_ids, skip_special_tokens=False)[0]
+            parsed = processor.post_process_generation(decoded, task=task, image_size=first_img.size).get(task, {})
+            w, h = first_img.size
+            items: list[dict] = []
+            for bbox, lbl in zip(parsed.get("bboxes", [])[:6], parsed.get("labels", [])[:6]):
+                x0, y0, x1, y1 = bbox
+                items.append(
+                    {
+                        "label": str(lbl or "Detected Object").title()[:60],
+                        "category": _categorize_label(str(lbl)),
+                        "keyframe_index": 0,
+                        "box_2d": _normalize_box([y0 / h * 1000, x0 / w * 1000, y1 / h * 1000, x1 / w * 1000]),
+                    }
+                )
+            return items
+        finally:
+            del model
+            _release_device_cache(torch, device)
 
-    processor = AutoProcessor.from_pretrained(source)
-    model = AutoModelForImageTextToText.from_pretrained(
-        source,
-        torch_dtype=torch.bfloat16,
-        low_cpu_mem_usage=True,
-        device_map="auto" if device == "cuda" else None,
-    )
+    # Qwen2VLImageProcessor reads min_pixels/max_pixels directly (size dict is overridden by preprocessor_config.json)
+    proc_kwargs = {"min_pixels": 128 * 28 * 28, "max_pixels": 384 * 28 * 28} if device == "xpu" else {}
+    processor = AutoProcessor.from_pretrained(source, **proc_kwargs)
+    model_kwargs = {
+        "low_cpu_mem_usage": True,
+        "device_map": "auto" if device == "cuda" else None,
+        **dtype_kwarg,
+    }
+    if device == "xpu":
+        model_kwargs["attn_implementation"] = "sdpa"
+    model = AutoModelForImageTextToText.from_pretrained(source, **model_kwargs)
     if device != "cuda":
-        model = model.to(device)
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": first_img},
-                {"type": "text", "text": build_discovery_prompt()},
-            ],
-        }
-    ]
-    text_prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    inputs = processor(text=[text_prompt], images=[first_img], padding=True, return_tensors="pt").to(model.device)
-    with torch.inference_mode():
-        out_ids = model.generate(**inputs, max_new_tokens=384)
-    gen_ids = out_ids[:, inputs.input_ids.shape[1] :]
-    decoded = processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
-    return _extract_json_array(decoded)
+        model = model.to(device).eval()
+    try:
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": first_img},
+                    {"type": "text", "text": build_discovery_prompt()},
+                ],
+            }
+        ]
+        text_prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=[text_prompt], images=[first_img], padding=True, return_tensors="pt").to(model.device)
+        with torch.inference_mode():
+            out_ids = model.generate(**inputs, max_new_tokens=256, do_sample=False)
+        gen_ids = out_ids[:, inputs.input_ids.shape[1] :]
+        decoded = processor.batch_decode(gen_ids, skip_special_tokens=True)[0]
+        return _extract_json_array(decoded)
+    finally:
+        # Release VLM VRAM before SAM 2.1 / ComfyUI run on the same GPU
+        del model
+        _release_device_cache(torch, device)
 
 
 async def discover_with_local_vlm(keyframes: list[dict], video_meta: dict) -> list[dict]:

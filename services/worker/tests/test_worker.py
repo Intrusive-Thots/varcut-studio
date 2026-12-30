@@ -436,3 +436,164 @@ def test_fal_and_runway_aleph2_http_contracts(tmp_path: Path, monkeypatch) -> No
     assert v2v_calls[0]["videoUri"] == "runway://ephemeral/123"
     assert v2v_calls[0]["keyframes"][0]["seconds"] == 1.25
 
+
+def test_fallback_render_non16_9_and_mismatched_mask_fps(tmp_path: Path) -> None:
+    """Reproduces 848x540 (30fps) source + 320x204 (12fps) mask maskedmerge size mismatch."""
+    src_mp4 = tmp_path / "source_848x540.mp4"
+    mask_mp4 = tmp_path / "mask_320x204.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=#223344:s=848x540:r=30:d=2.0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(src_mp4),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=white:s=320x204:r=12:d=1.9",
+            "-vf", "format=gray", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(mask_mp4),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    var = Variable(
+        id="var_2",
+        label="Cloak",
+        category="wardrobe",
+        color="#10b981",
+        edit=VariableEdit(action="replace_prompt", prompt="crimson silk cloak", feather=8.0),
+    )
+    out_mp4 = tmp_path / "out_480p.mp4"
+    ffmpeg_utils.apply_fallback_visual_pass(
+        src_mp4, mask_mp4, var, RenderVideoSettings(resolution="480p"), out_mp4, tmp_path
+    )
+    assert out_mp4.exists() and out_mp4.stat().st_size > 1000
+    meta = ffmpeg_utils.probe_video(out_mp4)
+    assert meta["height"] == 480
+
+
+def test_comfyui_mask_normalization_matches_frame_count(tmp_path: Path) -> None:
+    """Normalized ComfyUI mask must have exact target width, height, fps, and num_frames."""
+    mask_in = tmp_path / "mask_12fps.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=white:s=320x204:r=12:d=1.9",
+            "-vf", "format=gray", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(mask_in),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    mask_norm = tmp_path / "mask_norm.mp4"
+    comfyui_client.normalize_mask_for_comfyui(mask_in, mask_norm, width=752, height=480, fps=30.0, num_frames=61)
+    assert mask_norm.exists()
+    meta = ffmpeg_utils.probe_video(mask_norm)
+    assert meta["width"] == 752
+    assert meta["height"] == 480
+    assert ffmpeg_utils.count_video_frames(mask_norm) == 61
+
+
+def test_comfyui_onnx_device_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WAN_ONNX_DEVICE lets local Arc XPU workers request CUDAExecutionProvider on remote pods."""
+    var = Variable(
+        id="var_1",
+        label="Host",
+        category="character",
+        color="#38bdf8",
+        edit=VariableEdit(action="replace_prompt", prompt="stylized robot"),
+    )
+    monkeypatch.setenv("WAN_ONNX_DEVICE", "CUDAExecutionProvider")
+    params = comfyui_client.build_workflow_params(
+        source_name="src.mp4",
+        mask_name="mask.mp4",
+        reference_name="ref.png",
+        variable=var,
+        video_cfg=RenderVideoSettings(resolution="480p", quality="draft", seed=1),
+        fps=16.0,
+        width=480,
+        height=480,
+        num_frames=17,
+        output_prefix="test",
+    )
+    assert params["ONNX_DEVICE"] == "CUDAExecutionProvider"
+
+
+def test_comfyui_animate_no_loop_and_env_int(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FRAME_WINDOW_SIZE matches NUM_FRAMES so 81-frame chunks do not trigger ping-pong looping."""
+    monkeypatch.setenv("WAN_BLOCKS_TO_SWAP", "12  # 24GB override")
+    monkeypatch.setenv("WAN_VACE_BLOCKS_TO_SWAP", "")
+    var = Variable(
+        id="var_1",
+        label="Host",
+        category="character",
+        color="#38bdf8",
+        edit=VariableEdit(action="replace_image", prompt="cyberpunk host"),
+    )
+    assert comfyui_client.select_template(var, has_ref=True) == "wan22_animate_swap.json"
+    prompt_var = Variable(
+        id="var_2",
+        label="Host",
+        category="character",
+        color="#38bdf8",
+        edit=VariableEdit(action="replace_prompt", prompt="stylized robot"),
+    )
+    assert comfyui_client.select_template(prompt_var, has_ref=False) == "wan22_vace_swap.json"
+
+    params = comfyui_client.build_workflow_params(
+        source_name="src.mp4",
+        mask_name="mask.mp4",
+        reference_name="ref.png",
+        variable=var,
+        video_cfg=RenderVideoSettings(resolution="480p", quality="draft", seed=7),
+        fps=16.0,
+        width=480,
+        height=480,
+        num_frames=81,
+        output_prefix="noloop",
+    )
+    assert params["BLOCKS_TO_SWAP"] == 12
+    assert params["VACE_BLOCKS_TO_SWAP"] == 2
+    assert params["FRAME_WINDOW_SIZE"] == params["NUM_FRAMES"] == 81
+    wf = comfyui_client.build_workflow_payload("wan22_animate_swap.json", params)
+    assert wf["11"]["inputs"]["frame_window_size"] == 81
+
+
+def test_comfyui_detection_model_family_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """YOLO lookup must never fall back to ViTPose ONNX weights."""
+    det = tmp_path / "models" / "detection"
+    det.mkdir(parents=True)
+    (det / "vitpose-l-wholebody.onnx").write_bytes(b"fake")
+    monkeypatch.setattr(comfyui_client.settings, "comfyui_dir", tmp_path)
+    monkeypatch.delenv("WAN_YOLO_MODEL", raising=False)
+    monkeypatch.delenv("WAN_VITPOSE_MODEL", raising=False)
+    assert comfyui_client._pick_comfy_model("detection", ("yolov10m.onnx",), "WAN_YOLO_MODEL", "yolov10m.onnx") == "yolov10m.onnx"
+    assert comfyui_client._pick_comfy_model("detection", ("vitpose-l-wholebody.onnx",), "WAN_VITPOSE_MODEL", "vitpose-l-wholebody.onnx") == "vitpose-l-wholebody.onnx"
+
+
+def test_comfyui_mask_seek_past_end_clamps_to_last_frame(tmp_path: Path) -> None:
+    """Seeking past a slightly shorter mask must still emit num_frames instead of 0 frames."""
+    mask_in = tmp_path / "short_mask.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=white:s=320x180:r=12:d=1.0",
+            "-vf", "format=gray", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(mask_in),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    mask_out = tmp_path / "tail_mask.mp4"
+    comfyui_client.normalize_mask_for_comfyui(
+        mask_in, mask_out, width=320, height=176, fps=16.0, num_frames=17, start_sec=2.5
+    )
+    assert ffmpeg_utils.count_video_frames(mask_out) == 17
+
+
+def test_upload_enforces_max_upload_mb(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    cfg = Settings(data_dir=tmp_path / "data", max_upload_mb=1)
+    client = TestClient(create_app(cfg))
+    oversized = b"0" * (1024 * 1024 + 64)
+    resp = client.post("/jobs/upload", files={"file": ("big.mp4", oversized, "video/mp4")})
+    assert resp.status_code == 413
+
+
+

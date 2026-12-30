@@ -1,8 +1,10 @@
 """SAM 2.1 video mask tracking + fast NumPy color-spatial tracker fallback."""
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +12,27 @@ from PIL import Image
 
 from app.adapters.ffmpeg_utils import encode_frames_to_mp4
 from app.config import module_available, settings
+
+logger = logging.getLogger(__name__)
+
+_SAM2_FALLBACKS = (
+    ("sam2.1_hiera_large.pt", "configs/sam2.1/sam2.1_hiera_l.yaml"),
+    ("sam2.1_hiera_base_plus.pt", "configs/sam2.1/sam2.1_hiera_b+.yaml"),
+    ("sam2.1_hiera_small.pt", "configs/sam2.1/sam2.1_hiera_s.yaml"),
+    ("sam2.1_hiera_tiny.pt", "configs/sam2.1/sam2.1_hiera_t.yaml"),
+)
+
+
+def _resolve_sam2_checkpoint() -> tuple[Path, str]:
+    candidates = [(settings.sam2_checkpoint, settings.sam2_config), *_SAM2_FALLBACKS]
+    for ckpt_name, cfg_name in candidates:
+        for base in (settings.models_dir / "sam2", settings.models_dir):
+            cand = base / ckpt_name
+            if cand.exists():
+                return cand, cfg_name
+    raise FileNotFoundError(
+        f"SAM 2.1 checkpoint missing: {settings.models_dir / 'sam2' / settings.sam2_checkpoint}"
+    )
 
 
 def _hex_to_rgb(color_hex: str) -> tuple[int, int, int]:
@@ -52,10 +75,9 @@ def _save_mask_and_overlay(
     out_dir: Path,
     var_id: str,
 ) -> tuple[Path, Path]:
-    work_m = out_dir / f"_tmp_m_{var_id}"
-    work_o = out_dir / f"_tmp_o_{var_id}"
-    work_m.mkdir(parents=True, exist_ok=True)
-    work_o.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_m = Path(tempfile.mkdtemp(prefix=f"_tmp_m_{var_id}_", dir=out_dir))
+    work_o = Path(tempfile.mkdtemp(prefix=f"_tmp_o_{var_id}_", dir=out_dir))
     rgb_color = np.array(_hex_to_rgb(color_hex), dtype=np.float32)
 
     try:
@@ -113,17 +135,13 @@ def _track_with_sam2(
     import torch
     from sam2.build_sam import build_sam2_video_predictor  # type: ignore
 
-    ckpt = settings.models_dir / "sam2" / settings.sam2_checkpoint
-    if not ckpt.exists():
-        ckpt = settings.models_dir / settings.sam2_checkpoint
-    if not ckpt.exists():
-        raise FileNotFoundError(f"SAM 2.1 checkpoint missing: {ckpt}")
+    ckpt, sam2_cfg = _resolve_sam2_checkpoint()
+    device = "cuda" if torch.cuda.is_available() else ("xpu" if hasattr(torch, "xpu") and torch.xpu.is_available() else "cpu")
+    predictor = build_sam2_video_predictor(sam2_cfg, str(ckpt), device=device)
+    state = None
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    predictor = build_sam2_video_predictor(settings.sam2_config, str(ckpt), device=device)
-
-    frames_dir = out_dir / f"_sam_frames_{var_id}"
-    frames_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir = Path(tempfile.mkdtemp(prefix=f"_sam_frames_{var_id}_", dir=out_dir))
     try:
         for i, fp in enumerate(src_frames):
             shutil.copy2(fp, frames_dir / f"{i:05d}.jpg")
@@ -177,6 +195,12 @@ def _track_with_sam2(
         return mask_mp4, overlay_mp4, resolved_box
     finally:
         shutil.rmtree(frames_dir, ignore_errors=True)
+        del state
+        del predictor
+        if device == "xpu" and hasattr(torch, "xpu"):
+            torch.xpu.empty_cache()
+        elif device == "cuda":
+            torch.cuda.empty_cache()
 
 
 def _track_with_numpy_fallback(
@@ -281,7 +305,8 @@ def track_variable(
     Returns (mask_mp4, overlay_mp4, resolved_box_2d, backend_used).
     """
     track_fps = min(float(video_meta.get("fps") or 24.0), 12.0)
-    frames_dir = out_dir / f"_track_src_{var_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir = Path(tempfile.mkdtemp(prefix=f"_track_src_{var_id}_", dir=out_dir))
     try:
         src_frames = _extract_frames_for_tracking(video_path, frames_dir, track_fps)
         if not src_frames:
@@ -293,8 +318,8 @@ def track_variable(
                     video_path, src_frames, track_fps, var_id, color_hex, out_dir, box_2d, point_xy, point_sec
                 )
                 return m_mp4, o_mp4, rbox, "sam2.1"
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("SAM 2.1 tracking failed for %s (%s); falling back to color-spatial tracker.", var_id, exc)
 
         m_mp4, o_mp4, rbox = _track_with_numpy_fallback(
             src_frames, track_fps, var_id, color_hex, out_dir, box_2d, point_xy, point_sec

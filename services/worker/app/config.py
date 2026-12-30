@@ -24,6 +24,14 @@ if load_dotenv:
     load_dotenv(REPO_ROOT / ".env", override=False)
     load_dotenv(WORKER_DIR / ".env", override=False)
 
+_hf_home = os.getenv("HF_HOME", "").strip()
+if _hf_home:
+    _hf_anchor = Path(_hf_home).anchor
+    if _hf_anchor and not Path(_hf_anchor).exists():
+        _fallback_hf = REPO_ROOT / "runtime" / ".hf_cache"
+        _fallback_hf.mkdir(parents=True, exist_ok=True)
+        os.environ["HF_HOME"] = str(_fallback_hf)
+
 
 def _bool(name: str, default: bool = False) -> bool:
     v = os.getenv(name)
@@ -101,14 +109,40 @@ def detect_gpu() -> str | None:
         import subprocess
 
         try:
-            out = subprocess.run(
+            res = subprocess.run(
                 ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
                 capture_output=True, text=True, timeout=5,
-            ).stdout.strip()
-            return out.splitlines()[0] if out else None
+            )
+            out = res.stdout.strip()
+            if res.returncode == 0 and out:
+                return out.splitlines()[0]
         except Exception:
-            return None
+            pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            return f"{props.name}, {round(props.total_memory / (1024**3), 1)} GB"
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            props = torch.xpu.get_device_properties(0)
+            return f"{props.name}, {round(props.total_memory / (1024**3), 1)} GB (XPU)"
+    except Exception:
+        pass
     return None
+
+
+def get_torch_device() -> str:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda"
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            return "xpu"
+    except Exception:
+        pass
+    return "cpu"
 
 
 VALID = {

@@ -46,6 +46,9 @@ def detect_vram_gb() -> float:
         if torch.cuda.is_available():
             props = torch.cuda.get_device_properties(0)
             return round(props.total_memory / (1024**3), 2)
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            props = torch.xpu.get_device_properties(0)
+            return round(props.total_memory / (1024**3), 2)
     except Exception:
         pass
     return 0.0
@@ -240,6 +243,15 @@ def main() -> int:
     if args.dry_run:
         print("\n[Dry-run] Skipping actual Hugging Face downloads.")
         return 0
+
+    hf_home = os.getenv("HF_HOME", "").strip()
+    if hf_home:
+        hf_anchor = Path(hf_home).anchor
+        if hf_anchor and not Path(hf_anchor).exists():
+            fallback_hf = args.models_dir.parent / ".hf_cache"
+            fallback_hf.mkdir(parents=True, exist_ok=True)
+            os.environ["HF_HOME"] = str(fallback_hf)
+            print(f"[INFO] HF_HOME '{hf_home}' drive is unavailable; using {fallback_hf}")
 
     try:
         from huggingface_hub import hf_hub_download, snapshot_download

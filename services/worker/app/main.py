@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,13 +65,23 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
-    # Keep strong references to background tasks
+    # Keep strong references to background tasks and prevent duplicate concurrent job runs
     background_tasks_set: set[asyncio.Task[None]] = set()
+    active_job_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
 
-    def _spawn(coro) -> None:
+    def _spawn(coro, key: tuple[str, str] | None = None) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)
         background_tasks_set.add(task)
         task.add_done_callback(background_tasks_set.discard)
+        if key is not None:
+            active_job_tasks[key] = task
+
+            def _clear(_t: asyncio.Task[None]) -> None:
+                if active_job_tasks.get(key) is task:
+                    active_job_tasks.pop(key, None)
+
+            task.add_done_callback(_clear)
+        return task
 
     def _require_job(job_id: str) -> Job:
         job = store.get(job_id)
@@ -154,10 +165,23 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         if suffix not in {".mp4", ".mov", ".webm", ".mkv", ".m4v"}:
             suffix = ".mp4"
         dest = job_dir / f"source{suffix}"
-        content = await file.read()
-        if not content:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
-        dest.write_bytes(content)
+        max_bytes = max(1, int(cfg_settings.max_upload_mb)) * 1024 * 1024
+        total_written = 0
+        try:
+            with dest.open("wb") as fh:
+                while chunk := await file.read(1024 * 1024):
+                    total_written += len(chunk)
+                    if total_written > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File exceeds maximum upload size ({cfg_settings.max_upload_mb} MB)",
+                        )
+                    fh.write(chunk)
+            if total_written == 0:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        except HTTPException:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
         try:
             return await asyncio.to_thread(_ingest_video_sync, job_id, dest, file.filename or f"source{suffix}")
         except Exception as exc:
@@ -182,7 +206,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @app.post("/jobs/{job_id}/discover", response_model=Job)
     async def discover_job(job_id: str, body: DiscoverRequest | None = None) -> Job:
-        _require_job(job_id)
+        existing = _require_job(job_id)
+        running = active_job_tasks.get(("discover", job_id))
+        if running and not running.done():
+            return existing
         job = store.update_progress(
             job_id,
             status="discovering",
@@ -192,7 +219,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             error=None,
         )
         req_provider = body.provider if body else None
-        _spawn(pipeline.run_discovery_task(job_id, req_provider, store, cfg_store, cfg_settings))
+        _spawn(
+            pipeline.run_discovery_task(job_id, req_provider, store, cfg_store, cfg_settings),
+            key=("discover", job_id),
+        )
         return job
 
     @app.post("/jobs/{job_id}/add-point-variable", response_model=Variable)
@@ -292,7 +322,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @app.post("/jobs/{job_id}/render", response_model=Job)
     async def render_job(job_id: str, body: RenderRequest) -> Job:
-        _require_job(job_id)
+        existing = _require_job(job_id)
+        running = active_job_tasks.get(("render", job_id))
+        if running and not running.done():
+            return existing
         job = store.update_progress(
             job_id,
             status="rendering",
@@ -301,7 +334,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             message="Queued video render...",
             error=None,
         )
-        _spawn(pipeline.run_render_task(job_id, body, store, cfg_store, cfg_settings))
+        _spawn(
+            pipeline.run_render_task(job_id, body, store, cfg_store, cfg_settings),
+            key=("render", job_id),
+        )
         return job
 
     @app.get("/jobs/{job_id}/status")

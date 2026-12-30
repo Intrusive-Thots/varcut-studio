@@ -13,7 +13,8 @@ varcut-studio/
 │   └── app/adapters/         # vision_discover, sam2_tracker, comfyui_client,
 │                             # cloud_video_client, audio_pipeline, ffmpeg_utils
 ├── workflows/                # ComfyUI API templates (Wan 2.2 VACE & Wan 2.2 Animate)
-├── scripts/                  # setup.sh, setup.ps1, configure_keys.py, download_models.py, start.sh
+├── scripts/                  # setup.{sh,ps1}, start.{sh,ps1}, run_task.mjs, configure_keys.py,
+│                             # download_models.py, bootstrap_cloud_comfy.sh
 └── docs/API.md               # Worker REST + SSE contract
 ```
 
@@ -36,6 +37,9 @@ varcut-studio/
 # Or include local ML + ComfyUI + models:
 .\scripts\setup.ps1 -LocalML -InstallComfyUI -DownloadModels
 ```
+
+Or via npm scripts (cross-platform): `npm run setup`, `npm run setup:local`, and `npm run setup:models`.
+For remote CUDA cloud GPU pods running headless ComfyUI over an SSH tunnel, use `bash scripts/bootstrap_cloud_comfy.sh`.
 
 ### 2. Configure Provider Mode & API Keys
 Walk through the interactive wizard (with exact URLs and live validation checks) to generate `.env` and `apps/web/.env.local`:

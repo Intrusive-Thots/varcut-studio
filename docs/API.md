@@ -16,6 +16,7 @@ the web client prefixes them with the worker base URL.
 | GET | `/config` | – | `ProviderConfig` |
 | PUT | `/config` | `Partial<ProviderConfig>` | `ProviderConfig` |
 | POST | `/jobs/upload` | multipart `file` | `Job` |
+| POST | `/jobs/sample` | – | `Job` (generated 4s demo clip) |
 | GET | `/jobs` | – | `Job[]` (most recent first) |
 | GET | `/jobs/{id}` | – | `Job` |
 | POST | `/jobs/{id}/discover` | `{ provider?: VisionProvider }` | `Job` (status → `discovering`, runs async) |
@@ -26,7 +27,7 @@ the web client prefixes them with the worker base URL.
 | POST | `/jobs/{id}/audio/transcribe` | – | `{ segments: TranscriptSegment[] }` |
 | POST | `/jobs/{id}/audio/layer` | multipart `file` | `{ url }` |
 | POST | `/jobs/{id}/render` | `RenderRequest` | `Job` (status → `rendering`, runs async) |
-| GET | `/jobs/{id}/status` | – | **SSE** stream: `data: <Job JSON>\n\n` on each change; closes after `done`/`error` |
+| GET | `/jobs/{id}/status` | – | **SSE** stream: `data: <Job JSON>\n\n` on each change; closes after `ready`/`done`/`error` |
 | GET | `/jobs/{id}/status?poll=1` | – | `Job` JSON (polling fallback) |
 | GET | `/files/{path}` | – | static file from the data directory |
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ import numpy as np
 from app.adapters.ffmpeg_utils import mix_audio_tracks
 from app.config import key, module_available, settings
 from app.models import Job, RenderAudioSettings, TranscriptSegment
+
+logger = logging.getLogger(__name__)
 
 ELEVENLABS_VOICE_MAP = {
     "elevenlabs_rachel": "21m00Tcm4TlvDq8ikWAM",
@@ -55,8 +58,8 @@ def separate_stems(audio_wav: Path, work_dir: Path, *, allow_ml: bool = True) ->
                 shutil.copy2(stem_folder / "vocals.wav", vocals_out)
                 shutil.copy2(stem_folder / "no_vocals.wav", bg_out)
                 return vocals_out, bg_out, "demucs-htdemucs"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Demucs stem separation failed (%s); falling back to FFmpeg band split.", exc)
 
     # FFmpeg vocal/background split fallback
     subprocess.run(
@@ -115,8 +118,8 @@ def transcribe_audio(
             ]
             if parsed:
                 return parsed, f"faster-whisper ({settings.whisper_model})"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("faster-whisper transcription failed (%s); falling back to template transcript.", exc)
 
     d = max(duration, 2.0)
     mid = round(d / 2.0, 2)
@@ -187,6 +190,12 @@ async def synthesize_dialogue(
             return out_wav, f"elevenlabs ({voice_id})"
 
     if provider == "local" and module_available("kokoro"):
+        kokoro_voice = voice if not voice.startswith("elevenlabs_") else "af_heart"
+        note_suffix = ""
+        if kokoro_voice == "qwen3_clone":
+            logger.warning("qwen3_clone is not yet implemented locally; falling back to Kokoro af_heart.")
+            kokoro_voice = "af_heart"
+            note_suffix = ", fallback from qwen3_clone"
         try:
             def _run_kokoro() -> Path:
                 import torch  # type: ignore
@@ -197,16 +206,15 @@ async def synthesize_dialogue(
                 import soundfile as sf  # type: ignore
 
                 pipe = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M")
-                kokoro_voice = voice if not voice.startswith("elevenlabs_") else "af_heart"
                 chunks = [audio for _, _, audio in pipe(text, voice=kokoro_voice, speed=1.0)]
                 merged = np.concatenate(chunks) if chunks else np.zeros(24000, dtype=np.float32)
                 sf.write(str(out_wav), merged, 24000)
                 return out_wav
 
             await asyncio.to_thread(_run_kokoro)
-            return out_wav, f"kokoro-82m ({voice})"
-        except Exception:
-            pass
+            return out_wav, f"kokoro-82m ({kokoro_voice}{note_suffix})"
+        except Exception as exc:
+            logger.warning("Kokoro TTS synthesis failed (%s); falling back to synthetic cadence WAV.", exc)
 
     _write_synthetic_speech_wav(text, out_wav, duration)
     return out_wav, "synthetic-cadence-tts (dry-run/fallback)"

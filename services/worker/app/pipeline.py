@@ -326,7 +326,13 @@ async def run_render_task(
                 )
         else:
             # Sequential per-variable pass: ComfyUI (Wan 2.2 VACE/Animate) or FFmpeg masked dry-run
+            pass_video_meta = job.video.model_dump()
             for i, var in enumerate(modified_vars, start=1):
+                if i > 1:
+                    try:
+                        pass_video_meta = await asyncio.to_thread(ffmpeg_utils.probe_video, current_video)
+                    except Exception:
+                        pass
                 stage_label = f"Rendering Pass {i}/{total_passes}"
                 base_pct = 20 + int(((i - 1) / total_passes) * 55)
                 store.update_progress(
@@ -348,7 +354,7 @@ async def run_render_task(
                             ref_file,
                             var,
                             req.video,
-                            job.video.model_dump(),
+                            pass_video_meta,
                             pass_out,
                             on_progress=lambda p, m: store.update_progress(
                                 job_id,

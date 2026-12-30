@@ -6,10 +6,23 @@ WORKER_DIR="$ROOT_DIR/services/worker"
 WEB_DIR="$ROOT_DIR/apps/web"
 
 if [[ -f "$ROOT_DIR/.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "$ROOT_DIR/.env"
-  set +a
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="$(echo "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    val="$(echo "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [[ "$val" =~ ^\".*\"$ || "$val" =~ ^\'.*\'$ ]]; then
+      val="${val:1:${#val}-2}"
+    else
+      val="${val%%[[:space:]]#*}"
+      val="$(echo "$val" | sed 's/[[:space:]]*$//')"
+    fi
+    if [[ -z "${!key+x}" ]]; then
+      export "$key=$val"
+    fi
+  done < "$ROOT_DIR/.env"
 fi
 
 VARCUT_MODE="${VARCUT_MODE:-hybrid}"
@@ -37,9 +50,11 @@ trap cleanup SIGINT SIGTERM EXIT
 if [[ "$VARCUT_MODE" == "hybrid" || "$VARCUT_MODE" == "free_local" ]]; then
   if curl -fsS --max-time 1 "$COMFYUI_URL/system_stats" >/dev/null 2>&1; then
     echo "[OK] ComfyUI online at $COMFYUI_URL"
+  elif [[ "${1:-}" != "--with-comfyui" && ! "$COMFYUI_URL" =~ ^http://(127\.0\.0\.1|localhost):8188/?$ ]]; then
+    echo "[INFO] COMFYUI_URL=$COMFYUI_URL points to a remote/tunneled server; skipping local ComfyUI startup."
   elif [[ "${1:-}" == "--with-comfyui" && -f "$ROOT_DIR/runtime/ComfyUI/main.py" ]]; then
     echo "Starting ComfyUI at $COMFYUI_URL..."
-    "$WORKER_DIR/.venv/bin/python" "$ROOT_DIR/runtime/ComfyUI/main.py" --listen 127.0.0.1 --port 8188 &
+    "$WORKER_DIR/.venv/bin/python" "$ROOT_DIR/runtime/ComfyUI/main.py" --listen 127.0.0.1 --port 8188 --disable-mmap &
     PIDS+=("$!")
   else
     echo "[INFO] ComfyUI not reachable at $COMFYUI_URL (Hybrid mode will use Cloud keys or FFmpeg Dry-Run preview)."

@@ -120,9 +120,11 @@ VENV_PIP="$WORKER_DIR/.venv/bin/pip"
 
 "$VENV_PIP" install --upgrade pip wheel setuptools
 
+TORCH_EXTRA_ARGS=()
 if [[ "$SKIP_TORCH" == "false" ]]; then
   if [[ "$HAS_NVIDIA" == "true" ]]; then
     echo "Installing PyTorch (CUDA 12.4 wheel)..."
+    TORCH_EXTRA_ARGS=(--extra-index-url https://download.pytorch.org/whl/cu124)
     "$VENV_PIP" install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
   elif [[ "$OS_NAME" == "Darwin" ]]; then
     echo "Installing PyTorch (Apple Silicon / macOS)..."
@@ -137,7 +139,10 @@ fi
 
 if [[ "$LOCAL_ML" == "true" ]]; then
   echo "Installing optional local ML stack (Transformers, SAM 2.1, Whisper, Demucs, Kokoro)..."
-  "$VENV_PIP" install -r "$WORKER_DIR/requirements-local.txt"
+  if [[ "$HAS_NVIDIA" != "true" ]]; then
+    export SAM2_BUILD_CUDA=0
+  fi
+  "$VENV_PIP" install "${TORCH_EXTRA_ARGS[@]}" -r "$WORKER_DIR/requirements-local.txt"
 fi
 
 echo ""
@@ -150,7 +155,7 @@ if [[ "$INSTALL_COMFYUI" == "true" ]]; then
   else
     echo "ComfyUI already exists at $COMFY_DIR"
   fi
-  "$VENV_PIP" install -r "$COMFY_DIR/requirements.txt"
+  "$VENV_PIP" install "${TORCH_EXTRA_ARGS[@]}" -r "$COMFY_DIR/requirements.txt"
 
   CUSTOM_DIR="$COMFY_DIR/custom_nodes"
   mkdir -p "$CUSTOM_DIR"
@@ -162,7 +167,7 @@ if [[ "$INSTALL_COMFYUI" == "true" ]]; then
       echo "Cloning custom node $dir_name..."
       git clone --depth 1 "$repo_url" "$CUSTOM_DIR/$dir_name"
       if [[ -f "$CUSTOM_DIR/$dir_name/requirements.txt" ]]; then
-        "$VENV_PIP" install -r "$CUSTOM_DIR/$dir_name/requirements.txt" || true
+        "$VENV_PIP" install "${TORCH_EXTRA_ARGS[@]}" -r "$CUSTOM_DIR/$dir_name/requirements.txt" || true
       fi
     else
       echo "Custom node $dir_name already installed."

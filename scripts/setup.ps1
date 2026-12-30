@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   VarCut Studio — Automated Windows Setup (PowerShell)
 .EXAMPLE
@@ -13,6 +13,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $WebDir = Join-Path $RootDir "apps\web"
 $WorkerDir = Join-Path $RootDir "services\worker"
@@ -34,10 +35,27 @@ function Require-Bin($Name, $Hint) {
 }
 
 Require-Bin "node" "winget install OpenJS.NodeJS.LTS"
-Require-Bin "python" "winget install Python.Python.3.12"
 Require-Bin "ffmpeg" "winget install Gyan.FFmpeg"
 Require-Bin "ffprobe" "winget install Gyan.FFmpeg"
 Require-Bin "git" "winget install Git.Git"
+
+# Prefer Python 3.12 (required for PyTorch XPU / CUDA ML wheels); fall back to python on PATH
+$PythonBin = $null
+if (Get-Command "py" -ErrorAction SilentlyContinue) {
+  try {
+    $Py312 = (& py -3.12 -c "import sys; print(sys.executable)" 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $Py312) { $PythonBin = $Py312.Trim() }
+  } catch {}
+}
+if (-not $PythonBin -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
+  $PythonBin = (Get-Command "python").Source
+}
+if (-not $PythonBin) {
+  Write-Host "[MISSING] python (3.12 recommended) not found. Install with: winget install Python.Python.3.12" -ForegroundColor Red
+  $Missing = $true
+} else {
+  Write-Host "[OK] Python: $PythonBin ($(& $PythonBin --version 2>&1))" -ForegroundColor Green
+}
 
 if ($Missing) {
   throw "Install missing system binaries above, open a new terminal, and re-run setup.ps1."
@@ -49,9 +67,10 @@ if ($NodeMajor -lt 20) {
 }
 
 $HasNvidia = $false
+$HasIntelArc = $false
 if (Get-Command "nvidia-smi" -ErrorAction SilentlyContinue) {
   try {
-    $GpuInfo = (nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | Select-Object -First 1)
+    $GpuInfo = (nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
     if ($LASTEXITCODE -eq 0 -and $GpuInfo) {
       $HasNvidia = $true
       Write-Host "[OK] NVIDIA GPU detected: $GpuInfo" -ForegroundColor Green
@@ -59,7 +78,17 @@ if (Get-Command "nvidia-smi" -ErrorAction SilentlyContinue) {
   } catch {}
 }
 if (-not $HasNvidia) {
-  Write-Host "[INFO] No NVIDIA GPU detected (CPU / Cloud mode)." -ForegroundColor Yellow
+  try {
+    $Gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+    $ArcGpu = $Gpus | Where-Object { $_ -match "Intel.*Arc" } | Select-Object -First 1
+    if ($ArcGpu) {
+      $HasIntelArc = $true
+      Write-Host "[OK] Intel Arc GPU detected: $ArcGpu (PyTorch XPU mode)" -ForegroundColor Green
+    }
+  } catch {}
+}
+if (-not $HasNvidia -and -not $HasIntelArc) {
+  Write-Host "[INFO] No NVIDIA or Intel Arc GPU detected (CPU / Cloud mode)." -ForegroundColor Yellow
 }
 
 if (-not (Test-Path (Join-Path $RootDir ".env"))) {
@@ -79,16 +108,22 @@ Pop-Location
 Write-Host "`n--- 2/3: Setting up Python Worker (.venv) ---"
 $VenvDir = Join-Path $WorkerDir ".venv"
 if (-not (Test-Path $VenvDir)) {
-  python -m venv $VenvDir
+  & $PythonBin -m venv $VenvDir
 }
 $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 $VenvPip = Join-Path $VenvDir "Scripts\pip.exe"
 
 & $VenvPy -m pip install --upgrade pip wheel setuptools
+$TorchExtraArgs = @()
 if (-not $SkipTorch) {
   if ($HasNvidia) {
     Write-Host "Installing PyTorch (CUDA 12.4 wheel)..."
+    $TorchExtraArgs = @("--extra-index-url", "https://download.pytorch.org/whl/cu124")
     & $VenvPip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+  } elseif ($HasIntelArc) {
+    Write-Host "Installing PyTorch (Intel XPU wheel)..."
+    $TorchExtraArgs = @("--extra-index-url", "https://download.pytorch.org/whl/xpu")
+    & $VenvPip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/xpu
   } else {
     Write-Host "Installing PyTorch (CPU wheel)..."
     & $VenvPip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
@@ -98,7 +133,10 @@ if (-not $SkipTorch) {
 
 if ($LocalML) {
   Write-Host "Installing local ML stack..."
-  & $VenvPip install -r (Join-Path $WorkerDir "requirements-local.txt")
+  if (-not $HasNvidia) {
+    $env:SAM2_BUILD_CUDA = "0"
+  }
+  & $VenvPip install @TorchExtraArgs -r (Join-Path $WorkerDir "requirements-local.txt")
 }
 
 Write-Host "`n--- 3/3: ComfyUI & Models ---"
@@ -107,7 +145,7 @@ if ($InstallComfyUI) {
   if (-not (Test-Path $ComfyDir)) {
     git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git $ComfyDir
   }
-  & $VenvPip install -r (Join-Path $ComfyDir "requirements.txt")
+  & $VenvPip install @TorchExtraArgs -r (Join-Path $ComfyDir "requirements.txt")
   $CustomDir = Join-Path $ComfyDir "custom_nodes"
   New-Item -ItemType Directory -Force -Path $CustomDir | Out-Null
 
@@ -122,7 +160,7 @@ if ($InstallComfyUI) {
     if (-not (Test-Path $Dest)) {
       git clone --depth 1 $n.Url $Dest
       $Req = Join-Path $Dest "requirements.txt"
-      if (Test-Path $Req) { & $VenvPip install -r $Req }
+      if (Test-Path $Req) { & $VenvPip install @TorchExtraArgs -r $Req }
     }
   }
   & $VenvPip install onnx gguf
@@ -132,4 +170,5 @@ if ($DownloadModels) {
   & $VenvPy (Join-Path $RootDir "scripts\download_models.py")
 }
 
-Write-Host "`nSetup complete! Run: python scripts\configure_keys.py" -ForegroundColor Green
+Write-Host "`nSetup complete! Run: npm run setup:keys" -ForegroundColor Green
+exit 0

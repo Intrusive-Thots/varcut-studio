@@ -77,6 +77,34 @@ def probe_video(video_path: Path) -> dict:
     }
 
 
+def count_video_frames(video_path: Path) -> int:
+    proc = _run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-count_frames",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_read_frames,nb_frames",
+            "-of",
+            "json",
+            str(video_path),
+        ],
+        timeout=30,
+    )
+    info = json.loads(proc.stdout or "{}")
+    streams = info.get("streams", [])
+    if not streams:
+        return 0
+    raw = streams[0].get("nb_read_frames") or streams[0].get("nb_frames") or 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def extract_keyframes(video_path: Path, out_dir: Path, fps: float = 1.0) -> list[dict]:
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("frame_*.jpg"):
@@ -317,6 +345,9 @@ def apply_fallback_visual_pass(
     digest = int(hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:6], 16)
     hue_angle = ((digest % 300) + 30) - 150  # deterministic shift away from 0
     blur_sigma = max(1, int(round(var.edit.feather / 3.0)))
+    mask_strength = max(0.0, min(1.0, float(var.edit.mask_strength)))
+    color_match = max(0.0, min(1.0, float(var.edit.color_match)))
+    sat_boost = round(1.45 - 0.30 * color_match, 3)
 
     ref_file: Path | None = None
     for candidate_url in (var.edit.reference_cutout_url, var.edit.reference_image_url):
@@ -326,9 +357,15 @@ def apply_fallback_visual_pass(
                 ref_file = p
                 break
 
+    meta = probe_video(input_video)
+    src_w = max(2, int(meta.get("width") or 1280))
+    src_h = max(2, int(meta.get("height") or 720))
+    target_w = max(2, int(round((src_w / src_h) * target_h / 2)) * 2)
+    src_fps = max(1.0, float(meta.get("fps") or 24.0))
+
     if mask_video is None or not mask_video.exists():
         # Simple global pass
-        vf = f"scale=-2:{target_h},hue=h={hue_angle * 0.25:.1f}"
+        vf = f"scale={target_w}:{target_h},hue=h={hue_angle * 0.25:.1f}"
         _run(
             [
                 "ffmpeg",
@@ -360,15 +397,20 @@ def apply_fallback_visual_pass(
     elif action == "replace_image" and ref_file is not None:
         edit_chain = f"hue=h={hue_angle * 0.2:.1f}:s=1.1"
     elif action == "swap_texture":
-        edit_chain = f"hue=h={hue_angle}:s=1.45,eq=contrast=1.15"
+        edit_chain = f"hue=h={hue_angle}:s={sat_boost:.3f},eq=contrast=1.15"
     else:
-        edit_chain = f"hue=h={hue_angle}:s=1.28,eq=contrast=1.08:brightness=0.03"
+        edit_chain = f"hue=h={hue_angle}:s={max(1.0, sat_boost - 0.12):.3f},eq=contrast=1.08:brightness=0.03"
 
-    # Build filter_complex using maskedmerge with feathered mask
+    mask_filter = (
+        f"[1:v]fps={src_fps:.3f},scale={target_w}:{target_h},setsar=1,format=gray,"
+        f"gblur=sigma={blur_sigma},lut=y='val*{mask_strength:.3f}'[m];"
+    )
+
+    # Build filter_complex using maskedmerge with feathered mask scaled to exact video size & fps
     if action == "replace_image" and ref_file is not None:
         filter_complex = (
-            f"[0:v]scale=-2:{target_h},setsar=1,split=2[base][orig];"
-            f"[1:v]scale=-2:{target_h},setsar=1,format=gray,gblur=sigma={blur_sigma}[m];"
+            f"[0:v]scale={target_w}:{target_h},setsar=1,split=2[base][orig];"
+            f"{mask_filter}"
             f"[2:v][base]scale2ref=w=iw*{box_w_ratio:.3f}:h=ih*{box_h_ratio:.3f}[ref_scaled][base2];"
             f"[base2][ref_scaled]overlay=x=W*{cx_ratio:.3f}-w/2:y=H*{cy_ratio:.3f}-h/2[edited];"
             f"[orig][edited][m]maskedmerge,format=yuv420p[outv]"
@@ -395,9 +437,9 @@ def apply_fallback_visual_pass(
         ]
     else:
         filter_complex = (
-            f"[0:v]scale=-2:{target_h},setsar=1,split=2[orig][for_edit];"
+            f"[0:v]scale={target_w}:{target_h},setsar=1,split=2[orig][for_edit];"
             f"[for_edit]{edit_chain}[edited];"
-            f"[1:v]scale=-2:{target_h},setsar=1,format=gray,gblur=sigma={blur_sigma}[m];"
+            f"{mask_filter}"
             f"[orig][edited][m]maskedmerge,format=yuv420p[outv]"
         )
         cmd = [

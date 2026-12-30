@@ -117,7 +117,21 @@
       "base_precision": "bf16",
       "quantization": "disabled",
       "load_device": "offload_device",
-      "attention_mode": "sdpa"
+      "attention_mode": "sdpa",
+      "block_swap_args": ["20", 0]
+    }
+  },
+  "20": {
+    "class_type": "WanVideoBlockSwap",
+    "_meta": { "title": "Block Swap (Fit 14B in 16GB VRAM)" },
+    "inputs": {
+      "blocks_to_swap": "{{BLOCKS_TO_SWAP}}",
+      "offload_img_emb": true,
+      "offload_txt_emb": true,
+      "use_non_blocking": false,
+      "vace_blocks_to_swap": 0,
+      "prefetch_blocks": 0,
+      "block_swap_debug": false
     }
   },
   "8": {
@@ -163,7 +177,7 @@
       "height": "{{HEIGHT}}",
       "num_frames": "{{NUM_FRAMES}}",
       "force_offload": true,
-      "frame_window_size": 77,
+      "frame_window_size": "{{FRAME_WINDOW_SIZE}}",
       "colormatch": "mkl",
       "pose_strength": "{{MOTION_STRENGTH}}",
       "face_strength": "{{MOTION_STRENGTH}}"

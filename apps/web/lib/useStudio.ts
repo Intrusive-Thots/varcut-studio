@@ -176,8 +176,26 @@ export function useStudio() {
     }
   }, []);
 
+  const clearPendingPatches = useCallback(() => {
+    Object.values(patchTimers.current).forEach(clearTimeout);
+    for (const k of Object.keys(patchTimers.current)) delete patchTimers.current[k];
+    for (const k of Object.keys(pendingPatches.current)) delete pendingPatches.current[k];
+  }, []);
+
+  const flushPendingPatches = useCallback(async (jobId: string) => {
+    const entries = Object.entries(pendingPatches.current);
+    Object.values(patchTimers.current).forEach(clearTimeout);
+    for (const k of Object.keys(patchTimers.current)) delete patchTimers.current[k];
+    for (const k of Object.keys(pendingPatches.current)) delete pendingPatches.current[k];
+    if (entries.length === 0) return;
+    await Promise.all(
+      entries.map(([varId, patch]) => api.patchVariable(jobId, varId, patch))
+    );
+  }, []);
+
   const handleUpload = useCallback(
     async (file: File) => {
+      clearPendingPatches();
       setUploading(true);
       setErrorBanner(null);
       try {
@@ -199,10 +217,11 @@ export function useStudio() {
         setUploading(false);
       }
     },
-    [watchJobStatus]
+    [clearPendingPatches, watchJobStatus]
   );
 
   const handleLoadSample = useCallback(async () => {
+    clearPendingPatches();
     setUploading(true);
     setErrorBanner(null);
     try {
@@ -223,10 +242,11 @@ export function useStudio() {
     } finally {
       setUploading(false);
     }
-  }, [watchJobStatus]);
+  }, [clearPendingPatches, watchJobStatus]);
 
   const handleRediscover = useCallback(async () => {
     if (!job) return;
+    clearPendingPatches();
     setErrorBanner(null);
     try {
       prevStatusRef.current = "discovering";
@@ -236,7 +256,7 @@ export function useStudio() {
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : "Discovery failed");
     }
-  }, [job, watchJobStatus]);
+  }, [clearPendingPatches, job, watchJobStatus]);
 
   const handleAddPointVariable = useCallback(
     async (sec: number, x: number, y: number, label?: string, category?: Category) => {
@@ -421,6 +441,7 @@ export function useStudio() {
     }
 
     try {
+      await flushPendingPatches(job.id);
       prevStatusRef.current = "rendering";
       const started = await api.startRender(job.id, {
         video: { ...videoSettings, seed: effectiveSeed },
@@ -431,16 +452,14 @@ export function useStudio() {
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : "Render failed to start");
     }
-  }, [job, videoSettings, audioSettings, watchJobStatus]);
+  }, [job, videoSettings, audioSettings, flushPendingPatches, watchJobStatus]);
 
   const handleNewProject = useCallback(() => {
     if (unsubRef.current) {
       unsubRef.current();
       unsubRef.current = null;
     }
-    Object.values(patchTimers.current).forEach(clearTimeout);
-    patchTimers.current = {};
-    pendingPatches.current = {};
+    clearPendingPatches();
     if (typeof window !== "undefined") {
       localStorage.removeItem(LAST_JOB_KEY);
     }
@@ -452,7 +471,7 @@ export function useStudio() {
     setErrorBanner(null);
     setVideoSettings(DEFAULT_VIDEO_SETTINGS);
     setAudioSettings(DEFAULT_AUDIO_SETTINGS);
-  }, []);
+  }, [clearPendingPatches]);
 
   return {
     health,

@@ -77,6 +77,37 @@ def probe_video(video_path: Path) -> dict:
     }
 
 
+def probe_audio(audio_path: Path) -> dict:
+    proc = _run(
+        [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            str(audio_path),
+        ],
+        timeout=30,
+    )
+    info = json.loads(proc.stdout or "{}")
+    streams = info.get("streams", [])
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if a_stream is None:
+        raise ValueError(f"No audio stream found in {audio_path}")
+    raw_dur = a_stream.get("duration") or info.get("format", {}).get("duration") or "0"
+    try:
+        duration = round(float(raw_dur), 3)
+    except ValueError:
+        duration = 0.0
+    return {
+        "has_audio": True,
+        "duration": duration,
+        "codec": a_stream.get("codec_name"),
+    }
+
+
 def count_video_frames(video_path: Path) -> int:
     proc = _run(
         [

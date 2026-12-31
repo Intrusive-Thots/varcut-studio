@@ -24,7 +24,10 @@ def _rel_url(path: Path, data_dir: Path) -> str:
 def _data_path(url: str | None, data_dir: Path) -> Path | None:
     if not url or not url.startswith("/files/"):
         return None
-    p = (data_dir / url.removeprefix("/files/")).resolve()
+    root = data_dir.resolve()
+    p = (root / url.removeprefix("/files/")).resolve()
+    if not p.is_relative_to(root):
+        return None
     return p if p.exists() else None
 
 

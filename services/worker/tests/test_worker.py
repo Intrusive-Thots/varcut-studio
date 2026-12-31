@@ -687,6 +687,23 @@ def test_upload_reference_audio_and_corrupt_cleanup(tmp_path: Path) -> None:
     audio_dir = data_dir / "jobs" / jid / "audio_work"
     assert not audio_dir.exists() or list(audio_dir.iterdir()) == []
 
+    # Valid audio-only WAV must pass validation (probe_audio, not probe_video)
+    wav_file = tmp_path / "tone.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", str(wav_file)],
+        check=True, capture_output=True, text=True,
+    )
+    good_audio = client.post(
+        f"/jobs/{jid}/audio/layer",
+        files={"file": ("tone.wav", wav_file.read_bytes(), "audio/wav")},
+    )
+    assert good_audio.status_code == 200
+    assert good_audio.json()["url"].endswith(".wav")
+
+    # pipeline._data_path must reject path traversal outside data_dir
+    from app import pipeline
+    assert pipeline._data_path("/files/../../.env", data_dir) is None
+
 
 def test_vision_discover_truncated_json_recovery() -> None:
     truncated = '[{"label": "Host", "category": "character", "keyframe_index": 0, "box_2d": [100, 100, 800, 500]}, {"label": "Cut'

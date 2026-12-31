@@ -348,7 +348,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                     fh.write(chunk)
             if total == 0:
                 raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
-            meta = await asyncio.to_thread(ffmpeg_utils.probe_video, dest)
+            meta = await asyncio.to_thread(ffmpeg_utils.probe_audio, dest)
             if not meta.get("has_audio"):
                 raise HTTPException(status_code=400, detail="Uploaded file does not contain a valid audio stream.")
         except HTTPException:

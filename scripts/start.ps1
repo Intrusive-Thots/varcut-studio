@@ -11,7 +11,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+$ExistingPaths = ($env:Path -split ";") | Where-Object { $_ }
+$SystemPaths = @(
+  ([System.Environment]::GetEnvironmentVariable("Path", "Machine") -split ";")
+  ([System.Environment]::GetEnvironmentVariable("Path", "User") -split ";")
+) | Where-Object { $_ -and ($ExistingPaths -notcontains $_) }
+if ($SystemPaths) { $env:Path = ($ExistingPaths + $SystemPaths) -join ";" }
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $WorkerDir = Join-Path $RootDir "services\worker"
 $WebDir = Join-Path $RootDir "apps\web"
@@ -74,7 +79,7 @@ try {
     } elseif (-not $IsLocalComfy -and -not $WithComfyUI) {
       Write-Host "[INFO] COMFYUI_URL=$ComfyUrl points to a remote/tunneled server; skipping local ComfyUI startup." -ForegroundColor Cyan
     } elseif (Test-Path $ComfyMain) {
-      $ComfyArgs = @($ComfyMain, "--listen", "127.0.0.1", "--port", "8188", "--disable-mmap")
+      $ComfyArgs = @("`"$ComfyMain`"", "--listen", "127.0.0.1", "--port", "8188", "--disable-mmap")
       Write-Host "Starting ComfyUI at $ComfyUrl..."
       $ComfyProc = Start-Process -FilePath $VenvPy -ArgumentList $ComfyArgs -WorkingDirectory (Split-Path $ComfyMain) -NoNewWindow -PassThru
       $Procs += $ComfyProc
@@ -84,13 +89,13 @@ try {
   }
 
   Write-Host "Starting FastAPI worker on http://localhost:8000 ..."
-  $WorkerArgs = @("app.main:app", "--app-dir", $WorkerDir, "--host", "0.0.0.0", "--port", "8000", "--reload")
+  $WorkerArgs = @("app.main:app", "--app-dir", "`"$WorkerDir`"", "--host", "0.0.0.0", "--port", "8000", "--reload")
   $WorkerProc = Start-Process -FilePath $VenvUvicorn -ArgumentList $WorkerArgs -WorkingDirectory $WorkerDir -NoNewWindow -PassThru
   $Procs += $WorkerProc
 
   Write-Host "Starting Next.js Studio on http://localhost:3000 ..."
   $CmdExe = "$env:SystemRoot\System32\cmd.exe"
-  $WebProc = Start-Process -FilePath $CmdExe -ArgumentList @("/c", "npm", "--prefix", $WebDir, "run", "dev") -WorkingDirectory $RootDir -NoNewWindow -PassThru
+  $WebProc = Start-Process -FilePath $CmdExe -ArgumentList @("/c", "npm", "--prefix", "`"$WebDir`"", "run", "dev") -WorkingDirectory $RootDir -NoNewWindow -PassThru
   $Procs += $WebProc
 
   $ComfyRestarts = 0
@@ -105,7 +110,7 @@ try {
         $BackoffSec = 2 * $ComfyRestarts
         Write-Host "[WARN] ComfyUI exited (code $($ComfyProc.ExitCode)). Restart $ComfyRestarts/$ComfyMaxRestarts in ${BackoffSec}s..." -ForegroundColor Yellow
         Start-Sleep -Seconds $BackoffSec
-        $ComfyArgs = @($ComfyMain, "--listen", "127.0.0.1", "--port", "8188", "--disable-mmap")
+        $ComfyArgs = @("`"$ComfyMain`"", "--listen", "127.0.0.1", "--port", "8188", "--disable-mmap")
         $ComfyStartedAt = Get-Date
         $ComfyProc = Start-Process -FilePath $VenvPy -ArgumentList $ComfyArgs -WorkingDirectory (Split-Path $ComfyMain) -NoNewWindow -PassThru
         $Procs = @($ComfyProc, $WorkerProc, $WebProc)

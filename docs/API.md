@@ -1,6 +1,6 @@
 # VarCut Studio — Worker API Contract
 
-Base URL: `http://localhost:8000` (configurable via `NEXT_PUBLIC_WORKER_URL`).
+Base URL: `http://localhost:8000` (the web client defaults to the same-origin Next.js proxy `/worker`, configurable via `NEXT_PUBLIC_WORKER_URL` and `WORKER_INTERNAL_URL`).
 All JSON is **snake_case**. All `*_url` fields are worker-relative paths (e.g. `/files/jobs/<id>/source.mp4`);
 the web client prefixes them with the worker base URL.
 

@@ -18,9 +18,12 @@ const VOICE_OPTIONS = [
   { value: "af_heart", label: "Kokoro-82M · Heart (US F)" },
   { value: "am_adam", label: "Kokoro-82M · Adam (US M)" },
   { value: "bf_emma", label: "Kokoro-82M · Emma (UK F)" },
-  { value: "elevenlabs_rachel", label: "ElevenLabs · Rachel" },
-  { value: "elevenlabs_adam", label: "ElevenLabs · Adam" },
-  { value: "elevenlabs_bella", label: "ElevenLabs · Bella" },
+  { value: "qwen3_clone", label: "Kokoro-82M · Source Pitch Clone" },
+  { value: "elevenlabs_rachel", label: "ElevenLabs · Rachel (TTS)" },
+  { value: "elevenlabs_adam", label: "ElevenLabs · Adam (TTS)" },
+  { value: "elevenlabs_bella", label: "ElevenLabs · Bella (TTS)" },
+  { value: "elevenlabs_sts_rachel", label: "ElevenLabs · Voice Changer (Rachel STS)" },
+  { value: "elevenlabs_sts_adam", label: "ElevenLabs · Voice Changer (Adam STS)" },
 ];
 
 export function AudioStudio({
@@ -147,7 +150,7 @@ export function AudioStudio({
                   htmlFor="voice-select"
                   className="text-[11px] text-studio-muted"
                 >
-                  Synthesis Voice (Kokoro-82M / ElevenLabs)
+                  Synthesis Voice (Kokoro-82M / Pitch Clone / ElevenLabs STS)
                 </label>
                 <select
                   id="voice-select"
